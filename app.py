@@ -2,36 +2,61 @@
 import json
 import os
 import secrets
+from contextlib import asynccontextmanager, contextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
 import psycopg
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool, PoolTimeout
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+pool = None
+
+@asynccontextmanager
+async def lifespan(app):
+    global pool
+    pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=0, max_size=2,
+        timeout=4, max_idle=60, num_workers=1, open=False,
+        kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
+    pool.open()
+    try:
+        yield
+    finally:
+        pool.close()
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 MAX_BODY = 512 * 1024
 
-@app.middleware("http")
-async def limit_body(request: Request, call_next):
-    if request.method == "POST":
-        size = 0
-        chunks = []
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > MAX_BODY:
-                return JSONResponse({"detail": "Requisição excede 512 KiB."}, 413)
-            chunks.append(chunk)
-        body = b"".join(chunks)
+class LimitBody:
+    def __init__(self, app):
+        self.app = app
 
-        async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        body = bytearray()
+        while True:
+            event = await receive()
+            if event["type"] == "http.disconnect":
+                return
+            body.extend(event.get("body", b""))
+            if len(body) > MAX_BODY:
+                return await JSONResponse({"detail": "Requisição excede 512 KiB."}, 413)(scope, receive, send)
+            if not event.get("more_body", False):
+                break
+        sent = False
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+        return await self.app(scope, replay, send)
 
-        request = Request(request.scope, receive)
-    return await call_next(request)
-
+app.add_middleware(LimitBody)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("APP_ORIGINS", "").split(),
@@ -46,13 +71,14 @@ def owner(authorization: str = Header(default="")):
     if not secrets.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
         raise HTTPException(401, "Autenticação necessária.")
 
+@contextmanager
 def connect():
-    url = os.getenv("DATABASE_URL")
-    if not url:
+    if pool is None:
         raise HTTPException(503, "Banco ainda não configurado.")
     try:
-        return psycopg.connect(url, sslmode="require", connect_timeout=4, options="-c statement_timeout=4000")
-    except psycopg.Error:
+        with pool.connection() as db:
+            yield db
+    except (PoolTimeout, psycopg.Error):
         raise HTTPException(503, "Banco indisponível.") from None
 
 class Project(BaseModel):

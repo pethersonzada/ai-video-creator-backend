@@ -1,0 +1,27 @@
+name: Validate Oracle infrastructure
+on:
+  push:
+    branches: [main]
+    paths: [deploy/infra-v1.sh, .github/workflows/validate-infra.yml]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n deploy/infra-v1.sh
+          python3 -m py_compile app.py
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('deploy/infra-v1.sh').read_text()
+          for marker,path in [('APP','app.py'),('REQ','requirements.txt'),('UNIT','deploy/ai-video-creator.service'),('CADDY','deploy/Caddyfile')]:
+              part=s.split("<<'"+marker+"'\n",1)[1].split("\n"+marker+"\n",1)[0]
+              assert part==Path(path).read_text().rstrip(), path
+          print('PASS: embedded configuration matches tracked files')
+          PY
+          sha256sum deploy/infra-v1.sh

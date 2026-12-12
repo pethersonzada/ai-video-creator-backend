@@ -1,11 +1,23 @@
-{$VIDEO_DOMAIN} {
+137-131-243-114.sslip.io {
+    encode gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Strict-Transport-Security "max-age=86400"
+        -Server
+    }
+    log {
+        output file /var/log/caddy/ai-video-access.log {
+            roll_size 10MiB
+            roll_keep 3
+            roll_keep_for 168h
+        }
+    }
     @api path /api/* /health /ready
     handle @api {
         reverse_proxy 127.0.0.1:8091
     }
     handle {
-        root * /srv/ai-video-creator
-        try_files {path} /index.html
-        file_server
+        respond 404
     }
 }
