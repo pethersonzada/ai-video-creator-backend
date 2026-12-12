@@ -1,0 +1,54 @@
+name: Oracle VM operations
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operacao autorizada
+        required: true
+        type: choice
+        options: [diagnostic, swap]
+  push:
+    branches: [main]
+    paths: [deploy/ops-request.txt]
+permissions:
+  contents: read
+concurrency:
+  group: oracle-ai-video-ops
+  cancel-in-progress: false
+jobs:
+  operate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Executar operacao restrita
+        shell: bash
+        env:
+          SSH_KEY: ${{ secrets.VM_OPS_SSH_KEY }}
+          SSH_HOST_KEY: ${{ secrets.VM_OPS_KNOWN_HOSTS }}
+          MANUAL_OPERATION: ${{ inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            request=$(curl --fail --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github.raw+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/deploy/ops-request.txt?ref=$GITHUB_SHA")
+            operation=$(printf '%s\n' "$request" | head -n 1)
+          else
+            operation="$MANUAL_OPERATION"
+          fi
+          case "$operation" in diagnostic|swap) ;; *) echo 'Operacao nao autorizada'; exit 1;; esac
+          [[ -n "$SSH_KEY" && -n "$SSH_HOST_KEY" ]] || { echo 'Configure os dois secrets de deploy.'; exit 1; }
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$tmp/key"
+          printf '%s\n' "$SSH_HOST_KEY" > "$tmp/known_hosts"
+          unset SSH_KEY GH_TOKEN
+          ssh -F /dev/null -T -i "$tmp/key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            ai-video-ops@137.131.243.114 "$operation"
