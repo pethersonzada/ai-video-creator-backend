@@ -1,2 +1,2 @@
-diagnostic
-initial-remote-connection-test
+swap
+provision-2-gib-after-verified-diagnostics
