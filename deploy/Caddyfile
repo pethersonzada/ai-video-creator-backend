@@ -1,0 +1,11 @@
+{$VIDEO_DOMAIN} {
+    @api path /api/* /health /ready
+    handle @api {
+        reverse_proxy 127.0.0.1:8091
+    }
+    handle {
+        root * /srv/ai-video-creator
+        try_files {path} /index.html
+        file_server
+    }
+}
