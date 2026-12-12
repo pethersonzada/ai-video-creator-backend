@@ -1,0 +1,2 @@
+diagnostic
+initial-remote-connection-test
