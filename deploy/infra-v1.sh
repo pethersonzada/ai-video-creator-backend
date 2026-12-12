@@ -14,7 +14,7 @@ marker=$base/.infra-v1
 echo '=== PRECHECK ==='
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 22.04 ]]
-[[ $(swapon --bytes --noheadings --show=SIZE | awk '{s+=$1} END {printf "%.0f",s}') -ge 2147483648 ]]
+[[ $(swapon --bytes --noheadings --show=SIZE | awk '{s+=$1} END {printf "%.0f",s}') -ge 2146435072 ]]
 [[ $(df -B1 --output=avail / | tail -1) -ge 5368709120 ]]
 for svc in nginx apache2; do
   if systemctl is-active --quiet "$svc"; then echo "Proxy conflitante: $svc"; exit 1; fi
@@ -355,7 +355,7 @@ cat > /etc/caddy/Caddyfile.ai-video-candidate <<'CADDY'
     }
 }
 CADDY
-caddy validate --config /etc/caddy/Caddyfile.ai-video-candidate --adapter caddyfile
+runuser -u caddy -- caddy validate --config /etc/caddy/Caddyfile.ai-video-candidate --adapter caddyfile
 if [[ ! -f /etc/caddy/Caddyfile.ai-video-original ]]; then cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.ai-video-original; fi
 install -m 0644 /etc/caddy/Caddyfile.ai-video-candidate /etc/caddy/Caddyfile
 systemctl enable --now caddy
