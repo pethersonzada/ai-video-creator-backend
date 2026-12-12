@@ -1,2 +1,2 @@
-swap
-provision-2-gib-after-verified-diagnostics
+infra-v1
+provision-after-local-digest-authorization
