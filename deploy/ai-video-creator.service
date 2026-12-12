@@ -1,0 +1,21 @@
+[Unit]
+Description=AI Video Creator API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ai-video
+Group=ai-video
+WorkingDirectory=/opt/ai-video-creator/current
+EnvironmentFile=/etc/ai-video-creator.env
+ExecStart=/opt/ai-video-creator/current/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8091 --workers 1 --limit-concurrency 16 --timeout-keep-alive 5
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
