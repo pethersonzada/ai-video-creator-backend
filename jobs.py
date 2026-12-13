@@ -1,0 +1,128 @@
+"""A single persistent worker. No provider keys, arbitrary commands or server rendering."""
+import logging
+import threading
+import uuid
+from psycopg.types.json import Jsonb
+from providers import ACTIVE, Cancelled, InvalidStoryboard
+
+log = logging.getLogger("ai_video.jobs")
+FIELDS = "id,provider,model,status,error_code,created_at,updated_at"
+def snapshot(row):
+    return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt"),row))
+
+class Queue:
+    def __init__(self, connect, providers=None):
+        self.connect = connect
+        self.providers = ACTIVE if providers is None else providers
+        self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.thread = None
+
+    def start(self):
+        # A crash cannot be mistaken for success; no automatic replay of paid/network inference.
+        with self.connect() as db:
+            db.execute("UPDATE video_jobs SET status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,error_code='restart',updated_at=now() WHERE status IN ('running','cancel_requested')")
+        self.thread = threading.Thread(target=self.loop, name="storyboard-queue", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.wake.set()
+        if self.thread:
+            self.thread.join(timeout=5)
+
+    def create(self, provider, model, request):
+        if provider not in self.providers:
+            raise ValueError("provider_disabled")
+        job_id = uuid.uuid4()
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO video_jobs (id,provider,model,request,status) VALUES (%s,%s,%s,%s,'queued') RETURNING "+FIELDS,
+                (job_id,provider,model,Jsonb(request))).fetchone()
+        self.wake.set()
+        return snapshot(row)
+
+    def list(self):
+        with self.connect() as db:
+            rows = db.execute("SELECT "+FIELDS+" FROM video_jobs ORDER BY created_at DESC LIMIT 50").fetchall()
+        return [snapshot(r) for r in rows]
+
+    def get(self, job_id):
+        with self.connect() as db:
+            row = db.execute("SELECT "+FIELDS+",result FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
+        return {**snapshot(row[:-1]),"result":row[-1]} if row else None
+
+    def cancel(self, job_id):
+        with self.connect() as db:
+            row = db.execute(
+                "UPDATE video_jobs SET status=CASE WHEN status='queued' THEN 'cancelled' WHEN status='running' THEN 'cancel_requested' ELSE status END,updated_at=now() WHERE id=%s RETURNING "+FIELDS,
+                (job_id,)).fetchone()
+        self.wake.set()
+        return snapshot(row) if row else None
+
+    def cancelled(self, job_id):
+        if self.stop.is_set():
+            return True
+        with self.connect() as db:
+            row = db.execute("SELECT status FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
+        return row is None or row[0] != "running"
+
+    def claim(self):
+        with self.connect() as db:
+            # Transaction advisory lock plus partial unique index guard single active task.
+            if not db.execute("SELECT pg_try_advisory_xact_lock(4210882)").fetchone()[0]:
+                return None
+            return db.execute("""
+                WITH candidate AS (
+                  SELECT id FROM video_jobs WHERE status='queued'
+                  AND NOT EXISTS (SELECT FROM video_jobs WHERE status IN ('running','cancel_requested'))
+                  ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+                )
+                UPDATE video_jobs j SET status='running',updated_at=now()
+                FROM candidate WHERE j.id=candidate.id
+                RETURNING j.id,j.provider,j.request
+            """).fetchone()
+
+    def finish(self, job_id, status, result=None, error=None):
+        with self.connect() as db:
+            db.execute("""
+                UPDATE video_jobs SET
+                  status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE %s END,
+                  result=CASE WHEN status='cancel_requested' THEN NULL ELSE %s END,
+                  error_code=CASE WHEN status='cancel_requested' THEN NULL ELSE %s END,
+                  updated_at=now() WHERE id=%s AND status IN ('running','cancel_requested')
+            """,(status,Jsonb(result) if result is not None else None,error,job_id))
+
+    def run_one(self):
+        row = self.claim()
+        if row is None:
+            return False
+        job_id,provider,request = row
+        adapter = self.providers.get(provider)
+        if adapter is None:
+            self.finish(job_id,"failed",error="provider_disabled")
+            return True
+        try:
+            result = adapter.generate(request,lambda: self.cancelled(job_id))
+            if self.cancelled(job_id):
+                raise Cancelled()
+            self.finish(job_id,"succeeded",result)
+        except Cancelled:
+            self.finish(job_id,"interrupted" if self.stop.is_set() else "cancelled")
+        except InvalidStoryboard:
+            self.finish(job_id,"failed",error="invalid_storyboard")
+        except Exception:
+            # Do not emit provider response bodies, prompts or credentials.
+            log.warning("job_failed id=%s provider=%s",job_id,provider)
+            self.finish(job_id,"failed",error="provider_error")
+        return True
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                if self.run_one():
+                    continue
+            except Exception:
+                log.warning("queue_database_unavailable")
+            self.wake.wait(8)
+            self.wake.clear()

@@ -2,6 +2,9 @@
 import json
 import os
 import secrets
+import uuid
+from jobs import Queue
+from providers import catalog, validate_storyboard, InvalidStoryboard
 from contextlib import asynccontextmanager, contextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -14,17 +17,22 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 pool = None
+queue = None
 
 @asynccontextmanager
 async def lifespan(app):
-    global pool
+    global pool, queue
     pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=0, max_size=2,
         timeout=4, max_idle=60, num_workers=1, open=False,
         kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
     pool.open()
     try:
+        queue = Queue(connect)
+        queue.start()
         yield
     finally:
+        if queue is not None:
+            queue.close()
         pool.close()
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -94,6 +102,7 @@ def ready():
     try:
         with connect() as db:
             db.execute("SELECT id FROM projects LIMIT 0")
+            db.execute("SELECT id FROM video_jobs LIMIT 0")
     except psycopg.Error:
         raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
     return {"status": "ready"}
@@ -109,11 +118,10 @@ def models():
 @app.post("/api/projects", status_code=201, dependencies=[Depends(owner)])
 def create(project: Project):
     board = project.storyboard
-    scenes = board.get("scenes")
-    if not isinstance(scenes, list) or not 1 <= len(scenes) <= 60 or any(
-        not isinstance(scene, dict) for scene in scenes
-    ):
-        raise HTTPException(422, "O storyboard deve conter de 1 a 60 cenas.")
+    try:
+        validate_storyboard(board)
+    except InvalidStoryboard as exc:
+        raise HTTPException(422,str(exc)) from None
     with connect() as db:
         row = db.execute(
             "INSERT INTO projects (title, storyboard) VALUES (%s, %s) RETURNING id",
@@ -138,6 +146,40 @@ def project(project_id: int):
         raise HTTPException(404, "Projeto não encontrado.")
     return dict(zip(("id", "title", "storyboard"), row))
 
-@app.post("/api/jobs", dependencies=[Depends(owner)])
-def create_job():
-    raise HTTPException(503, "Geração remota desabilitada. Importe um storyboard.")
+
+class JobRequest(BaseModel):
+    provider: str = Field(min_length=1,max_length=40)
+    model: str | None = Field(default=None,max_length=120)
+    storyboard: dict | None = None
+
+@app.get("/api/providers", dependencies=[Depends(owner)])
+def providers():
+    return catalog()
+
+@app.post("/api/jobs",status_code=202,dependencies=[Depends(owner)])
+def create_job(job: JobRequest):
+    if job.provider != "assisted":
+        raise HTTPException(503,"Geração remota desabilitada. Importe um storyboard.")
+    if job.model is not None or job.storyboard is None:
+        raise HTTPException(422,"Validação assistida exige storyboard e não usa modelo.")
+    if queue is None:
+        raise HTTPException(503,"Fila indisponível.")
+    return queue.create("assisted",None,{"storyboard":job.storyboard})
+
+@app.get("/api/jobs",dependencies=[Depends(owner)])
+def list_jobs():
+    return queue.list()
+
+@app.get("/api/jobs/{job_id}",dependencies=[Depends(owner)])
+def get_job(job_id: uuid.UUID):
+    result=queue.get(job_id)
+    if result is None:
+        raise HTTPException(404,"Tarefa não encontrada.")
+    return result
+
+@app.post("/api/jobs/{job_id}/cancel",dependencies=[Depends(owner)])
+def cancel_job(job_id: uuid.UUID):
+    result=queue.cancel(job_id)
+    if result is None:
+        raise HTTPException(404,"Tarefa não encontrada.")
+    return result
