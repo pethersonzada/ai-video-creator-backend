@@ -6,7 +6,7 @@ import secrets
 import base64
 import uuid
 from jobs import Queue
-from production import Request as ProductionRequest, Manifest, preserve_approved
+from production import Request as ProductionRequest, Manifest, preserve_approved, Idea, Category
 from accounts import Accounts, Login, Register
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
@@ -300,8 +300,9 @@ def ai_usage(user=Depends(account)):
 @contextmanager
 def production_tenant(uid):
     with tenant_connect(uid) as db:
-        row=db.execute("SELECT relrowsecurity,relforcerowsecurity,relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=to_regclass('production_series')").fetchone()
-        if row!=(True,True,False):raise HTTPException(503,"Produção experimental indisponível; migração segura pendente.")
+        for table in ('production_series','production_ideas'):
+            row=db.execute("SELECT relrowsecurity,relforcerowsecurity,relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=to_regclass(%s)",(table,)).fetchone()
+            if row!=(True,True,False):raise HTTPException(503,"Produção experimental indisponível; migração segura pendente.")
         yield db
 
 class SeriesWrite(BaseModel):
@@ -315,7 +316,8 @@ def production_job(req:ProductionRequest,user=Depends(account)):
         if req.operation=="idea":
             titles=[r[0] for r in db.execute("SELECT title FROM projects ORDER BY id DESC LIMIT 20").fetchall()]
             titles += [r[0] for r in db.execute("SELECT manifest->'outline'->>'title' FROM production_series ORDER BY updated_at DESC LIMIT 20").fetchall()]
-            req.history=list(dict.fromkeys(titles+req.history))[:20]
+            titles += [r[0] for r in db.execute("SELECT idea->>'title' FROM production_ideas ORDER BY created_at DESC LIMIT 20").fetchall()]
+            req.history=list(dict.fromkeys(req.history+titles))[:20]
     try:return queue.create(user["id"],"multi",None,{"production":req.model_dump(exclude_none=True)})
     except AIError as e:raise HTTPException(429,e.code) from None
 
@@ -353,3 +355,20 @@ def update_series(ident:uuid.UUID,req:SeriesWrite,user=Depends(account)):
         revision=row[0]+1
         db.execute("UPDATE production_series SET revision=%s,manifest=%s,updated_at=now() WHERE id=%s",(revision,Jsonb(req.manifest.model_dump(exclude_none=True)),ident))
     return {"id":ident,"revision":revision,"manifest":req.manifest.model_dump(exclude_none=True)}
+
+class IdeaWrite(BaseModel):
+    category:Category
+    idea:Idea
+@app.post("/api/production/ideas",status_code=201)
+def create_idea(req:IdeaWrite,user=Depends(account)):
+    ident=uuid.uuid4()
+    with production_tenant(user["id"]) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,3))",(str(user["id"]),))
+        if db.execute("SELECT count(*) FROM production_ideas").fetchone()[0]>=100:raise HTTPException(429,"Limite de ideias.")
+        db.execute("INSERT INTO production_ideas(id,category,idea) VALUES(%s,%s,%s)",(ident,req.category,Jsonb(req.idea.model_dump())))
+    return {"id":ident,"category":req.category,"idea":req.idea.model_dump()}
+@app.get("/api/production/ideas")
+def list_ideas(user=Depends(account)):
+    with production_tenant(user["id"]) as db:
+        rows=db.execute("SELECT id,category,idea,created_at FROM production_ideas ORDER BY created_at DESC LIMIT 50").fetchall()
+    return [dict(zip(("id","category","idea","createdAt"),r)) for r in rows]
