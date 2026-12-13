@@ -57,7 +57,7 @@ class Candidate(unittest.TestCase):
         time.sleep(.05)
       self.assertEqual(result["status"],"succeeded",result);return result["result"]
     with patch.object(api,"Orchestrator",side_effect=lambda store:Orchestrator(store,httpx.MockTransport(transport))),TestClient(api.app) as c:
-      self.assertEqual(c.get("/ready").status_code,200)
+      self.assertEqual(c.get("/ready").json(),{"status":"ready","release":"cinema-production-v1"})
       for origin in (WEB,ANDROID):
         r=c.options("/api/auth/login",headers={"Origin":origin,"Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"authorization,content-type"})
         self.assertEqual(r.status_code,200);self.assertEqual(r.headers["access-control-allow-origin"],origin)
@@ -65,6 +65,7 @@ class Candidate(unittest.TestCase):
       r=c.post("/api/auth/login",headers={"Origin":ANDROID},json={"username":"owner","password":PASS});self.assertEqual(r.status_code,200,r.text)
       token=r.json()["token"];h=headers(token)
       self.assertEqual(c.get("/api/auth/status",headers=h).json()["accountId"],str(uid))
+      self.assertEqual(c.get("/api/production/capabilities",headers=h).json()["contract"],"cinema-production-v1")
       self.assertEqual(c.get(f"/api/projects/{pid}",headers=h).json()["storyboard"],BOARD)
       self.assertEqual(c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":"invalid"}).status_code,403)
       r=c.post("/api/auth/invite",headers=h,json={});self.assertEqual(r.status_code,200,r.text);invite=r.json()["invite"]

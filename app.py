@@ -25,6 +25,20 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 pool = None
 queue = None
+RELEASE = 'cinema-production-v1'
+TENANT_TABLES = ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings','production_series','production_ideas')
+AUTH_TABLES = ('accounts','account_sessions','account_invites','auth_attempts','external_identities','oauth_transactions','oauth_enrollments')
+def check_schema(db):
+    role=db.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
+    if not role or any(role):raise RuntimeError('Unsafe runtime database role')
+    for table in TENANT_TABLES:
+        row=db.execute('SELECT relrowsecurity,relforcerowsecurity,relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=to_regclass(%s)',(table,)).fetchone()
+        if row!=(True,True,False):raise RuntimeError('Unsafe tenant table configuration')
+    for table in AUTH_TABLES+TENANT_TABLES:
+        # SELECT is required; app's write paths and CI separately verify grants.
+        row=db.execute("SELECT has_table_privilege(current_user,to_regclass(%s),'SELECT')",(table,)).fetchone()
+        if not row or row!=(True,):raise RuntimeError('Candidate table unavailable')
+
 
 @asynccontextmanager
 async def lifespan(app):
@@ -37,11 +51,7 @@ async def lifespan(app):
         key=base64.b64decode(os.environ['BYOK_MASTER_KEY'],validate=True)
         if len(key)!=32:raise RuntimeError('BYOK master key invalid')
         with connect() as db:
-            role=db.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
-            if not role or any(role):raise RuntimeError('Unsafe runtime database role')
-            for table in ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings'):
-                row=db.execute('SELECT relrowsecurity,relforcerowsecurity,relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=to_regclass(%s)',(table,)).fetchone()
-                if not row or row!=(True,True,False):raise RuntimeError('Unsafe tenant table configuration')
+            check_schema(db)
         from providers import ACTIVE
         queue = Queue(worker_connect, ACTIVE, tenant=tenant_connect, multi_factory=lambda uid:Orchestrator(store_for(uid)))
         queue.start()
@@ -160,13 +170,10 @@ def health():
 def ready():
     try:
         with connect() as db:
-            db.execute("SELECT id FROM projects LIMIT 0")
-            db.execute("SELECT id FROM video_jobs LIMIT 0")
-            db.execute('SELECT account_id FROM byok_provider_config LIMIT 0')
-            db.execute('SELECT id FROM accounts LIMIT 0')
-    except psycopg.Error:
+            check_schema(db)
+    except (psycopg.Error,RuntimeError):
         raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
-    return {"status": "ready", "release":"byok-v1"}
+    return {"status":"ready","release":RELEASE}
 
 @app.get("/api/auth/status")
 def status(user=Depends(account)):
@@ -312,7 +319,7 @@ class SeriesWrite(BaseModel):
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account)):
