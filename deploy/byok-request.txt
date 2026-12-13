@@ -1,0 +1,2 @@
+byok-v1
+approved-install-after-bootstrap-rotation
