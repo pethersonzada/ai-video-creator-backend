@@ -6,7 +6,7 @@ import secrets
 import base64
 import uuid
 from jobs import Queue
-from production import Request as ProductionRequest, Manifest, preserve_approved, Idea, Category
+from production import Request as ProductionRequest, Manifest, preserve_approved, Idea, Category, max_parts
 from accounts import Accounts, Login, Register
 from google_oidc import Google, Start, Link, Finish, Enrollment, Password, available
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
@@ -170,7 +170,7 @@ def ready():
 
 @app.get("/api/auth/status")
 def status(user=Depends(account)):
-    return {"username":user['username'],"admin":user['admin'], "chatgpt": "disabled", "storyboardImport": True}
+    return {"accountId":str(user["id"]),"username":user['username'],"admin":user['admin'], "chatgpt": "disabled", "storyboardImport": True}
 
 @app.get("/api/models")
 def models(user=Depends(account)):
@@ -309,6 +309,11 @@ def production_tenant(uid):
 class SeriesWrite(BaseModel):
     manifest:Manifest
     revision:int=Field(default=0,ge=0)
+@app.get("/api/production/capabilities")
+def production_capabilities(user=Depends(account)):
+    with production_tenant(user["id"]):pass
+    return {"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0}
+
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account)):
     if queue is None:raise HTTPException(503,"Fila indisponível.")
@@ -338,6 +343,7 @@ def read_series(ident:uuid.UUID,user=Depends(account)):
 @app.post("/api/production/series",status_code=201)
 def create_series(req:SeriesWrite,user=Depends(account)):
     if req.revision!=0:raise HTTPException(409,"Revisão inválida.")
+    if len(req.manifest.episodes)>max_parts():raise HTTPException(422,"Limite de episódios da instalação.")
     ident=uuid.uuid4()
     with production_tenant(user["id"]) as db:
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))",(str(user["id"]),))

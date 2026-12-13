@@ -315,7 +315,10 @@ class Orchestrator:
         req=ProductionRequest.model_validate(request["production"])
         contract={"idea":IDEA,"outline":SERIES,"episode":CINEMA,"scene":CINEMA}[req.operation]
         # No cached surprises; each explicit request consumes at most three reviewed calls.
-        for p,m in self.store.candidates()[:3]:
+        candidates=self.store.candidates()
+        if req.target!='auto':candidates=[(p,m) for p,m in candidates if p==req.target]
+        if not candidates:raise AIError('selected_model_unavailable')
+        for p,m in candidates[:1 if req.target!='auto' else 3]:
             try:
                 data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
                 if req.operation=="outline":assert_outline(Outline.model_validate(data),req)

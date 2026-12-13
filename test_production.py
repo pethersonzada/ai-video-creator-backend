@@ -49,3 +49,16 @@ class ProductionTest(unittest.TestCase):
         assert_scene(DirectionBoard.model_validate(valid),req)
         valid["scenes"][1]["shots"][0]["camera"]["side"]=.2
         with self.assertRaises(ValueError):assert_scene(DirectionBoard.model_validate(valid),req)
+
+    def test_configurable_parts_and_target_provider(self):
+        from unittest.mock import patch
+        from production import max_parts
+        with patch.dict('os.environ',{'PRODUCTION_MAX_PARTS':'6'}):
+            self.assertEqual(max_parts(),6)
+            Request(operation='outline',category='suspense',theme='Farol',parts=6)
+            with self.assertRaises(ValueError):Request(operation='outline',category='suspense',theme='Farol',parts=7)
+        with patch.dict('os.environ',{'PRODUCTION_MAX_PARTS':'99'}):
+            self.assertEqual(max_parts(),8)
+        service=Orchestrator(Store(),httpx.MockTransport(lambda req: (_ for _ in ()).throw(AssertionError('No unexpected provider call'))))
+        with patch.object(service.store,'candidates',return_value=[('groq',GROQ)]):
+            with self.assertRaises(AIError):service.generate({'production':{'operation':'idea','category':'science','target':'openrouter'}},lambda:False)

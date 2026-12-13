@@ -1,5 +1,5 @@
 """Data-only production contracts. Never executes model output or fetches model URLs."""
-import json
+import json, os
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from cinema_direction import Actor, DirectionBoard, Voice
@@ -8,6 +8,10 @@ IDEA="production-idea-v1"
 SERIES="production-series-v1"
 Category=Literal["science","curiosities","history","technology","suspense","horror","scifi","mystery","comedy","education","fantasy"]
 FACTUAL={"science","curiosities","history","technology","education"}
+MAX_PARTS=8
+def max_parts():
+    try:return max(1,min(MAX_PARTS,int(os.getenv("PRODUCTION_MAX_PARTS","6"))))
+    except ValueError:return 4
 class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True,allow_inf_nan=False)
 class Idea(Strict):
@@ -43,7 +47,7 @@ class Outline(Strict):
     personalities:list[str]=Field(max_length=4)
     chronology:str=Field(min_length=3,max_length=1000)
     art_direction:str=Field(min_length=3,max_length=500)
-    episodes:list[EpisodePlan]=Field(min_length=1,max_length=4)
+    episodes:list[EpisodePlan]=Field(min_length=1,max_length=MAX_PARTS)
     @model_validator(mode="after")
     def identities(self):
         ids=[a.id for a in self.cast]
@@ -58,20 +62,22 @@ class Request(Strict):
     theme:str=Field(default="",max_length=90)
     script:str=Field(default="",max_length=12000)
     brief:str=Field(default="",max_length=8000)
-    parts:int=Field(default=1,ge=1,le=4)
+    parts:int=Field(default=1,ge=1,le=MAX_PARTS)
+    target:Literal['auto','groq','openrouter']='auto'
     duration:int=Field(default=60,ge=15,le=90)
     narrator:Voice="pm_santa"
     world:Literal["auto","ocean","space","forest","desert","city","lab"]="auto"
     genre:Literal["suspense","adventure","drama"]="suspense"
     history:list[str]=Field(default_factory=list,max_length=20)
     outline:Outline|None=None
-    episode:int|None=Field(default=None,ge=0,le=3)
+    episode:int|None=Field(default=None,ge=0,le=MAX_PARTS-1)
     board:DirectionBoard|None=None
     scene:int|None=Field(default=None,ge=0,le=4)
     @model_validator(mode="after")
     def valid(self):
         if any(len(x)>160 for x in self.history):
             raise ValueError("history")
+        if self.operation=="outline" and self.parts>max_parts():raise ValueError("parts_limit")
         if self.operation!="idea" and not self.theme.strip():
             raise ValueError("theme")
         if self.operation in ("episode","scene") and (self.outline is None or self.episode is None or self.episode>=len(self.outline.episodes)):
@@ -150,7 +156,7 @@ class Manifest(Strict):
     duration:int=Field(ge=15,le=90)
     seed:int=Field(ge=0,le=4294967295)
     outline:Outline
-    episodes:list[Episode]=Field(min_length=1,max_length=4)
+    episodes:list[Episode]=Field(min_length=1,max_length=MAX_PARTS)
     factual_review:bool=False
     @model_validator(mode="after")
     def consistent(self):
