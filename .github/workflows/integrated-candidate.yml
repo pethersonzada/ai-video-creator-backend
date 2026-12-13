@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   candidate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 12
     services:
       postgres:
@@ -31,10 +31,15 @@ jobs:
       - name: Real database and HTTP contracts (mock provider transport)
         run: |
           set -o pipefail
-          python -m pip install -r requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv
+          /usr/bin/python3 -m venv /tmp/avc-jammy-venv
+          /tmp/avc-jammy-venv/bin/python --version
+          /tmp/avc-jammy-venv/bin/python -c 'import sys;assert sys.version_info[:2]==(3,10)'
+          /tmp/avc-jammy-venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
           export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
           mkdir -p candidate-artifacts
-          python -m unittest -v test_candidate_integration 2>&1 | tee candidate-artifacts/integration.txt
+          /tmp/avc-jammy-venv/bin/python -m unittest -v test_candidate_integration 2>&1 | tee candidate-artifacts/integration.txt
       - name: Backup and isolated restore verification
         run: |
           set -euo pipefail
