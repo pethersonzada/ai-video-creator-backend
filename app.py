@@ -1,3 +1,4 @@
+from typing import Literal
 """Private project storage. Browser rendering remains in the Vite studio."""
 import json
 import os
@@ -215,6 +216,7 @@ class JobRequest(BaseModel):
     theme: str = Field(default="",max_length=90)
     duration: int = Field(default=75,ge=45,le=90)
     target: str | None = Field(default=None,max_length=40)
+    contract: Literal["directed-beats-v1","cinema-v2"] = "directed-beats-v1"
     benchmark: int = Field(default=0,ge=0,le=2)
 
 @app.get("/api/providers")
@@ -227,7 +229,7 @@ def create_job(job: JobRequest,user=Depends(account)):
         if job.mode not in ("economy","quality","auto","benchmark","test") or (job.mode not in ("benchmark","test") and len(job.theme.strip())<3):
             raise HTTPException(422,"Modo ou tema inválido.")
         if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
-        req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model}
+        req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model,"contract":job.contract}
         try:return queue.create(user['id'],'multi',None,req)
         except AIError as e:raise HTTPException(429,e.code) from None
     if job.provider != "assisted":
