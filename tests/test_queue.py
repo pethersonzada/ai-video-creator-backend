@@ -1,9 +1,11 @@
-import os,time,unittest
+import os,time,unittest,base64
 from fastapi.testclient import TestClient
 from app import app
 from providers import validate_storyboard,InvalidStoryboard,ACTIVE
 TOKEN="test-legacy-"+"x"*40
 os.environ["OWNER_TOKEN"]=TOKEN
+os.environ["BYOK_BOOTSTRAP_TOKEN"]=TOKEN
+os.environ.setdefault("BYOK_MASTER_KEY",base64.b64encode(os.urandom(32)).decode())
 BOARD={"title":"Teste","scenes":[{"lines":["A porta abriu."]},{"lines":["Ela entrou."]}]}
 def auth(token):return {"Authorization":"Bearer "+token}
 def accounts(client):

@@ -31,6 +31,7 @@ class Accounts:
             db.execute("INSERT INTO auth_attempts(username) VALUES(%s)",(name,))
     def issue(self,db,account):
         token=secrets.token_urlsafe(32)
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))",(str(account),))
         db.execute("DELETE FROM account_sessions WHERE expires_at<=now()")
         db.execute("DELETE FROM account_sessions WHERE token_hash IN (SELECT token_hash FROM account_sessions WHERE account_id=%s ORDER BY created_at DESC OFFSET 4)",(account,))
         db.execute("INSERT INTO account_sessions(token_hash,account_id,expires_at) VALUES(%s,%s,now()+interval '8 hours')",(digest(token),account))
@@ -47,7 +48,7 @@ class Accounts:
             if count>=100:raise HTTPException(429,"Capacidade de contas atingida.")
             first=count==0
             if first:
-                legacy=os.getenv("OWNER_TOKEN","")
+                legacy=os.getenv("BYOK_BOOTSTRAP_TOKEN","")
                 if len(legacy)<32 or not secrets.compare_digest(provided.encode(),legacy.encode()):
                     raise HTTPException(403,"Convite inválido.")
             else:
@@ -82,6 +83,7 @@ class Accounts:
         if not account["admin"]:raise HTTPException(403,"Somente administrador pode convidar.")
         token=secrets.token_urlsafe(32)
         with self.connect() as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,3))",(str(account["id"]),))
             db.execute("DELETE FROM account_invites WHERE expires_at<=now()")
             if db.execute("SELECT count(*) FROM account_invites WHERE created_by=%s",(account["id"],)).fetchone()[0]>=10:raise HTTPException(429,"Limite de convites.")
             db.execute("INSERT INTO account_invites(token_hash,created_by,expires_at) VALUES(%s,%s,now()+interval '24 hours')",(digest(token),account["id"]))

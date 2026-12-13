@@ -1,5 +1,6 @@
 """Private project storage. Browser rendering remains in the Vite studio."""
 import json
+import logging
 import os
 import secrets
 import uuid
@@ -19,6 +20,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 pool = None
 queue = None
 
@@ -73,7 +76,11 @@ class LimitBody:
 
 @app.middleware('http')
 async def no_cache(request,call_next):
-    response=await call_next(request)
+    origin=request.headers.get('origin')
+    if request.url.path.startswith('/api/') and request.method=='POST' and origin and origin not in os.getenv('APP_ORIGINS','').split():
+        response=JSONResponse({'detail':'Origem não autorizada.'},status_code=403)
+    else:
+        response=await call_next(request)
     if request.url.path.startswith('/api/'):
         response.headers['Cache-Control']='no-store'
         response.headers['Pragma']='no-cache'
@@ -146,8 +153,13 @@ def ready():
         with connect() as db:
             db.execute("SELECT id FROM projects LIMIT 0")
             db.execute("SELECT id FROM video_jobs LIMIT 0")
-    except psycopg.Error:
-        raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
+            db.execute("SELECT account_id FROM byok_provider_config LIMIT 0")
+            db.execute("SELECT id FROM accounts LIMIT 0")
+        import base64
+        if len(base64.b64decode(os.environ.get('BYOK_MASTER_KEY',''),validate=True))!=32:
+            raise HTTPException(503,'Criptografia não configurada.')
+    except (psycopg.Error,ValueError):
+        raise HTTPException(503, "Banco ou configuração indisponível.") from None
     return {"status": "ready"}
 
 @app.get("/api/auth/status")

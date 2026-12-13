@@ -11,7 +11,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 import base64
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, SecretStr
 from psycopg.types.json import Jsonb
 from providers import Cancelled
 
@@ -38,7 +38,7 @@ class Board(Strict):
     title: str=Field(min_length=3,max_length=90)
     beats: list[Beat]=Field(min_length=6,max_length=14)
 class Settings(Strict):
-    key: str=Field(default="",max_length=512)
+    key: SecretStr=Field(default=SecretStr(""),max_length=512)
     models: list[str]=Field(min_length=1,max_length=2)
     enabled: bool=False
     free_attested: bool=False
@@ -133,6 +133,7 @@ class Store:
         try:return self.cipher().decrypt(value[1:13],value[13:],self.aad(provider)).decode()
         except (InvalidTag,UnicodeError):raise AIError("credential_unreadable") from None
     def config(self,provider,s):
+        key=s.key.get_secret_value()
         if provider not in MODELS:raise AIError("provider_disabled")
         for model in s.models:guard_model(provider,model)
         if len(set(s.models))!=len(s.models):raise AIError("duplicate_model")
@@ -146,9 +147,9 @@ class Store:
         if s.enabled and not s.free_attested:raise AIError("free_account_confirmation_required")
         with self.connect() as db:
             old=db.execute("SELECT secret FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
-            if s.key:
-                if any(c.isspace() for c in s.key) or len(s.key)<12:raise AIError("invalid_key")
-                secret=self.encrypt(provider,s.key)
+            if key:
+                if any(c.isspace() for c in key) or len(key)<12:raise AIError("invalid_key")
+                secret=self.encrypt(provider,key)
             elif old:secret=old[0]
             else:raise AIError("key_required")
             if s.key:db.execute("DELETE FROM byok_cache")

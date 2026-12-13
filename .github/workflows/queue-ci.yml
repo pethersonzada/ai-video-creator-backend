@@ -28,6 +28,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Validate fixed installer digest and embedded files
+        run: |
+          bash -n deploy/byok-v1.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('deploy/byok-v1.sh').read_text()
+          for i,path in enumerate(["accounts.py","app.py","ai_multi.py","jobs.py","providers.py","requirements.txt","002_video_jobs.sql","003_ai_providers.sql","004_byok.sql","deploy/byok-smoke.py"]):
+              delimiter='BYOK_SOURCE_'+str(i)
+              assert s.split("<<'"+delimiter+"'\n",1)[1].split("\n"+delimiter+"\n",1)[0]==Path(path).read_text().rstrip(),path
+          print('PASS: embedded deployment sources match tracked files')
+          PY
+          sha256sum deploy/byok-v1.sh
       - run: |
           python3 -m venv /tmp/queue-venv
           /tmp/queue-venv/bin/pip install -q -r requirements.txt httpx
