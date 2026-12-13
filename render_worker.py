@@ -1,0 +1,234 @@
+"""Isolated render-worker ledger. No server endpoint, network, provider key or shell execution.
+
+Use on an authorized separate worker host only. Existing PostgreSQL BYOK queue is unchanged.
+SQLite is a single-host proof of the worker boundary, not a replacement for PostgreSQL/RLS.
+"""
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+import uuid
+from typing import Protocol
+
+from cinema_direction import DirectionBoard
+
+ACTIVE = ("queued", "running", "cancel_requested")
+TERMINAL = ("completed", "failed", "cancelled", "interrupted")
+MAX_FRAMES = 2700
+MAX_ACTIVE_ACCOUNT = 2
+MAX_ACTIVE_TOTAL = 8
+MAX_ATTEMPTS = 2
+MAX_SECONDS = 1800
+MAX_BYTES = 128 * 1024 * 1024
+
+class RenderError(ValueError):
+    pass
+
+class Renderer(Protocol):
+    """Trusted installed adapter; never an executable or path supplied by a storyboard."""
+    def render(self, board: dict, profile: str, output: Path, progress, cancelled) -> dict: ...
+    def validate(self, output: Path, profile: str) -> dict: ...
+
+class Ledger:
+    def __init__(self, root, clock=time.time):
+        self.root = Path(root).resolve()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.clock = clock
+        self.db = self.root / "tasks.sqlite3"
+        with self.tx() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks(
+                id TEXT PRIMARY KEY, account TEXT NOT NULL, board TEXT NOT NULL,
+                profile TEXT NOT NULL, state TEXT NOT NULL, frames INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                created REAL NOT NULL, updated REAL NOT NULL, deadline REAL,
+                error TEXT, bytes INTEGER, digest TEXT, validation TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state,created)")
+        os.chmod(self.db, 0o600)
+
+    @contextmanager
+    def tx(self):
+        db = sqlite3.connect(self.db, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def public(row):
+        if row is None:
+            return None
+        return {k: row[k] for k in ("id","profile","state","frames","total","attempts",
+                                    "created","updated","error","bytes","digest")}
+
+    def submit(self, account, board, profile):
+        if not isinstance(account,str) or not 1 <= len(account) <= 128:
+            raise RenderError("account")
+        if profile not in ("economy-720","cinema-720","cinema-1080"):
+            raise RenderError("profile")
+        raw = json.dumps(board, ensure_ascii=False, allow_nan=False)
+        if len(raw.encode()) > 96_000:
+            raise RenderError("board_size")
+        validated = DirectionBoard.model_validate_json(raw).model_dump_json(exclude_none=True)
+        now, ident = self.clock(), str(uuid.uuid4())
+        with self.tx() as db:
+            for where, args, cap in (("",(),MAX_ACTIVE_TOTAL),("AND account=?",(account,),MAX_ACTIVE_ACCOUNT)):
+                n = db.execute("SELECT count(*) FROM tasks WHERE state IN ('queued','running','cancel_requested') "+where,args).fetchone()[0]
+                if n >= cap:
+                    raise RenderError("queue_limit")
+            if db.execute("SELECT count(*) FROM tasks WHERE account=? AND created>?",(account,now-86400)).fetchone()[0] >= 10:
+                raise RenderError("daily_limit")
+            db.execute("INSERT INTO tasks(id,account,board,profile,state,created,updated) VALUES(?,?,?,?,'queued',?,?)",
+                       (ident,account,validated,profile,now,now))
+        return self.get(account,ident)
+
+    def get(self, account, ident):
+        with self.tx() as db:
+            return self.public(db.execute("SELECT * FROM tasks WHERE account=? AND id=?",(account,ident)).fetchone())
+
+    def claim(self):
+        now = self.clock()
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM tasks WHERE state IN ('running','cancel_requested')").fetchone():
+                return None
+            row = db.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
+            if not row:
+                return None
+            db.execute("UPDATE tasks SET state='running',attempts=attempts+1,frames=0,total=0,updated=?,deadline=? WHERE id=?",
+                       (now,now+MAX_SECONDS,row["id"]))
+            return {**self.public(row),"board":json.loads(row["board"]),"attempts":row["attempts"]+1,"state":"running"}
+
+    def progress(self, ident, attempt, frames, total):
+        if type(frames) is not int or type(total) is not int or not 0 <= frames <= total <= MAX_FRAMES or total == 0:
+            raise RenderError("frame_limit")
+        now = self.clock()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
+            if not row or row["state"] != "running" or row["attempts"] != attempt or now >= row["deadline"]:
+                raise RenderError("cancelled_or_expired")
+            if frames < row["frames"] or row["total"] not in (0,total):
+                raise RenderError("non_monotonic_progress")
+            db.execute("UPDATE tasks SET frames=?,total=?,updated=? WHERE id=?",(frames,total,now,ident))
+
+    def cancelled(self, ident, attempt):
+        with self.tx() as db:
+            row = db.execute("SELECT state,attempts,deadline FROM tasks WHERE id=?",(ident,)).fetchone()
+            return not row or row["state"]!="running" or row["attempts"]!=attempt or self.clock()>=row["deadline"]
+
+    def cancel(self, account, ident):
+        with self.tx() as db:
+            db.execute("""UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled'
+                       WHEN 'running' THEN 'cancel_requested' ELSE state END,updated=?
+                       WHERE id=? AND account=?""",(self.clock(),ident,account))
+        return self.get(account,ident)
+
+    def recover(self):
+        """Call only after confirming previous process exited; no implicit replay."""
+        with self.tx() as db:
+            db.execute("""UPDATE tasks SET state=CASE state WHEN 'cancel_requested' THEN 'cancelled'
+                       ELSE 'interrupted' END,error='restart',updated=?
+                       WHERE state IN ('running','cancel_requested')""",(self.clock(),))
+
+    def retry(self, account, ident):
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM tasks WHERE account=? AND id=?",(account,ident)).fetchone()
+            if not row or row["state"] not in ("failed","interrupted") or row["attempts"]>=MAX_ATTEMPTS:
+                raise RenderError("retry_not_allowed")
+            if db.execute("SELECT count(*) FROM tasks WHERE state IN ('queued','running','cancel_requested')").fetchone()[0] >= MAX_ACTIVE_TOTAL:
+                raise RenderError("queue_limit")
+            if db.execute("SELECT count(*) FROM tasks WHERE account=? AND state IN ('queued','running','cancel_requested')",(account,)).fetchone()[0] >= MAX_ACTIVE_ACCOUNT:
+                raise RenderError("queue_limit")
+            db.execute("UPDATE tasks SET state='queued',error=NULL,frames=0,total=0,updated=? WHERE id=?",(self.clock(),ident))
+        return self.get(account,ident)
+
+    def path(self, ident, attempt):
+        # Only internally generated UUID and attempt; no caller-controlled path.
+        if str(uuid.UUID(ident)) != ident or type(attempt) is not int or not 1<=attempt<=MAX_ATTEMPTS:
+            raise RenderError("path")
+        return self.root / f"{ident}-{attempt}.mp4"
+
+    def run_one(self, adapter: Renderer):
+        job = self.claim()
+        if job is None:
+            return None
+        ident, attempt = job["id"],job["attempts"]
+        output = self.path(ident,attempt)
+        error = "render_failed"
+        digest = None
+        size = None
+        validation = None
+        try:
+            adapter.render(job["board"],job["profile"],output,
+                           lambda f,t:self.progress(ident,attempt,f,t),
+                           lambda:self.cancelled(ident,attempt))
+            if self.cancelled(ident,attempt):
+                raise RenderError("cancelled_or_expired")
+            if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= MAX_BYTES:
+                raise RenderError("output_limit")
+            validation = adapter.validate(output,job["profile"])
+            expected = (1080,1920) if job["profile"]=="cinema-1080" else (720,1280)
+            if (validation.get("codec"),validation.get("audio"),validation.get("fps"),
+                validation.get("width"),validation.get("height"),validation.get("decoded")) != (
+                    "h264","aac",30,*expected,True):
+                raise RenderError("invalid_media")
+            size = output.stat().st_size
+            with output.open("rb") as stream:
+                digest = sha256()
+                for chunk in iter(lambda:stream.read(65536),b""):
+                    digest.update(chunk)
+                digest = digest.hexdigest()
+            error = None
+        except Exception:
+            # Do not persist arbitrary renderer messages (they may include paths or secrets).
+            pass
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
+            if row["attempts"] != attempt or row["state"] not in ("running","cancel_requested"):
+                output.unlink(missing_ok=True)
+                return None
+            if row["state"]=="cancel_requested":
+                state,error="cancelled","cancelled"
+            elif self.clock()>=row["deadline"]:
+                state,error="failed","time_limit"
+            elif error or row["total"]==0 or row["frames"]!=row["total"]:
+                state,error="failed","render_failed"
+            else:
+                state="completed"
+            if state!="completed":
+                output.unlink(missing_ok=True)
+                size=digest=validation=None
+            else:
+                os.chmod(output,0o600)
+            db.execute("""UPDATE tasks SET state=?,error=?,bytes=?,digest=?,validation=?,updated=?
+                          WHERE id=?""",(state,error,size,digest,json.dumps(validation),self.clock(),ident))
+        return state
+
+    def open_result(self, account, ident):
+        with self.tx() as db:
+            row=db.execute("SELECT * FROM tasks WHERE id=? AND account=? AND state='completed'",(ident,account)).fetchone()
+            if not row:
+                raise RenderError("not_found")
+            path=self.path(ident,row["attempts"])
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+            stream=os.fdopen(fd,"rb")
+            try:
+                if os.fstat(fd).st_size!=row["bytes"]:
+                    raise RenderError("result_changed")
+                digest=sha256()
+                for chunk in iter(lambda:stream.read(65536),b""):
+                    digest.update(chunk)
+                if digest.hexdigest()!=row["digest"]:
+                    raise RenderError("result_changed")
+                stream.seek(0)
+                return stream
+            except BaseException:
+                stream.close()
+                raise
