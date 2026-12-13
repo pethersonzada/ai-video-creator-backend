@@ -1,0 +1,61 @@
+name: Integrated release candidate (isolated database)
+on:
+  push:
+    branches: [feat/cinema-voice-v2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: runner
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: ai_video_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CANDIDATE_ADMIN: postgresql://runner:test-only@127.0.0.1:5432/ai_video_test?sslmode=disable
+      DATABASE_URL: postgresql://candidate_runtime:test-runtime@127.0.0.1:5432/ai_video_test?sslmode=disable
+      APP_ORIGINS: https://ai-video-creator-pearl.vercel.app https://localhost
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Real database and HTTP contracts (mock provider transport)
+        run: |
+          set -o pipefail
+          python -m pip install -r requirements.txt
+          export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
+          mkdir -p candidate-artifacts
+          python -m unittest -v test_candidate_integration 2>&1 | tee candidate-artifacts/integration.txt
+      - name: Backup and isolated restore verification
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-client
+          pg_dump --format=custom --no-owner --file=/tmp/candidate.dump "$CANDIDATE_ADMIN"
+          sha256sum /tmp/candidate.dump >/tmp/candidate.sha
+          sha256sum -c /tmp/candidate.sha
+          createdb --maintenance-db="$CANDIDATE_ADMIN" candidate_restore
+          restore="${CANDIDATE_ADMIN/ai_video_test/candidate_restore}"
+          pg_restore --exit-on-error --no-owner --dbname="$restore" /tmp/candidate.dump
+          for db in "$CANDIDATE_ADMIN" "$restore"; do
+            psql "$db" -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM accounts; SELECT count(*) FROM projects; SELECT count(*) FROM production_series; SELECT count(*) FROM byok_provider_config; SELECT md5(string_agg(manifest::text,',' ORDER BY id)) FROM production_series;" 
+          done > /tmp/counts
+          diff <(head -n 5 /tmp/counts) <(tail -n 5 /tmp/counts)
+          echo 'PASS: isolated pg_dump/pg_restore and row/manifest checks' > candidate-artifacts/restore.txt
+          rm -f /tmp/candidate.dump /tmp/candidate.sha /tmp/counts
+      - name: Package reviewed candidate source only
+        run: |
+          bash deploy/build-cinema-candidate.sh candidate-artifacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: integrated-backend-candidate
+          path: candidate-artifacts/
+          retention-days: 14

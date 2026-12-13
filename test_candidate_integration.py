@@ -1,0 +1,109 @@
+"""Candidate acceptance on PostgreSQL and the real API/worker; only provider HTTP is simulated."""
+import os, json, time, base64, unittest
+from pathlib import Path
+from unittest.mock import patch
+import psycopg, httpx
+from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+from test_cinema_direction import sample, GROQ, OPENROUTER
+from test_production import outline
+import app as api
+from ai_multi import Orchestrator
+
+ADMIN=os.environ["CANDIDATE_ADMIN"]
+RUNTIME=os.environ["DATABASE_URL"]
+WEB="https://ai-video-creator-pearl.vercel.app"
+ANDROID="https://localhost"
+PASS="fixture-password-12345"
+BOARD={"title":"Legacy","scenes":[{"lines":["A porta abriu."]},{"lines":["Ela entrou."]}]}
+IDEA=dict(title="Sinal no farol",theme="Farol",hook="Uma luz",synopsis="Sinal",characters=["Joana"],structure=["Chegada","Fim"],art_direction="Cartoon",ending="Descoberta",claims=[])
+def headers(token,origin=ANDROID):return {"Authorization":"Bearer "+token,"Origin":origin}
+class Candidate(unittest.TestCase):
+ def test_upgrade_and_complete_contract(self):
+    with psycopg.connect(ADMIN,autocommit=True) as db:
+      for path in ("001_projects.sql","002_video_jobs.sql","003_ai_providers.sql","004_byok.sql"):
+        db.execute(Path(path).read_text())
+      db.execute("CREATE ROLE candidate_runtime LOGIN PASSWORD 'test-runtime' NOSUPERUSER NOBYPASSRLS")
+      db.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON accounts,account_sessions,account_invites,auth_attempts,projects,video_jobs,byok_provider_config,byok_calls,byok_cache,byok_ratings TO candidate_runtime")
+      db.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO candidate_runtime")
+      # Mimic an already-installed BYOK account with a legacy project before new migrations.
+      from accounts import HASH
+      import uuid
+      uid=uuid.uuid4()
+      db.execute("INSERT INTO accounts(id,username,password_hash,admin) VALUES(%s,'owner',%s,true)",(uid,HASH.hash(PASS)))
+      pid=db.execute("INSERT INTO projects(account_id,title,storyboard) VALUES(%s,'Existing project',%s) RETURNING id",(uid,Jsonb(BOARD))).fetchone()[0]
+      for _ in range(2):
+        for path in ("005_production.sql","006_google_oidc.sql"):db.execute(Path(path).read_text())
+      db.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON external_identities,oauth_transactions,oauth_enrollments,production_series,production_ideas TO candidate_runtime")
+    seen=[]
+    def transport(req):
+      if req.url.path.endswith("/models"):
+        return httpx.Response(200,json={"data":[{"id":OPENROUTER,"pricing":{"prompt":"0","completion":"0","request":"0"},"supported_parameters":["response_format"]}]})
+      body=json.loads(req.content);seen.append(req.url.host)
+      assert req.headers["Authorization"]=="Bearer fixture-key-not-real"
+      raw=json.loads(body["messages"][1]["content"])
+      op=raw["operation"]
+      data=IDEA if op=="idea" else outline() if op=="outline" else sample()
+      if op=="outline":
+        data["episodes"]=[dict(data["episodes"][0],title="Parte "+str(i+1)) for i in range(raw["parts"])]
+      if op=="scene":data=raw["board"];data["scenes"][raw["scene"]]["shots"][0]["camera"]["side"]=0.4
+      return httpx.Response(200,json={"model":body["model"],"choices":[{"finish_reason":"stop","message":{"content":json.dumps(data)}}],"usage":{"cost":0,"prompt_tokens":100,"completion_tokens":50}})
+    def job(c,h,body):
+      r=c.post("/api/production/jobs",headers=h,json=body);self.assertEqual(r.status_code,202,r.text)
+      ident=r.json()["id"]
+      for _ in range(200):
+        result=c.get("/api/jobs/"+ident,headers=h).json()
+        if result["status"] not in ("queued","running"):break
+        time.sleep(.05)
+      self.assertEqual(result["status"],"succeeded",result);return result["result"]
+    with patch.object(api,"Orchestrator",side_effect=lambda store:Orchestrator(store,httpx.MockTransport(transport))),TestClient(api.app) as c:
+      self.assertEqual(c.get("/ready").status_code,200)
+      for origin in (WEB,ANDROID):
+        r=c.options("/api/auth/login",headers={"Origin":origin,"Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"authorization,content-type"})
+        self.assertEqual(r.status_code,200);self.assertEqual(r.headers["access-control-allow-origin"],origin)
+      self.assertEqual(c.post("/api/auth/login",headers={"Origin":"https://evil.invalid"},json={"username":"owner","password":PASS}).status_code,403)
+      r=c.post("/api/auth/login",headers={"Origin":ANDROID},json={"username":"owner","password":PASS});self.assertEqual(r.status_code,200,r.text)
+      token=r.json()["token"];h=headers(token)
+      self.assertEqual(c.get("/api/auth/status",headers=h).json()["accountId"],str(uid))
+      self.assertEqual(c.get(f"/api/projects/{pid}",headers=h).json()["storyboard"],BOARD)
+      self.assertEqual(c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":"invalid"}).status_code,403)
+      invite=c.post("/api/auth/invite",headers=h).json()["invite"]
+      r=c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":invite});self.assertEqual(r.status_code,201,r.text)
+      other=headers(r.json()["token"])
+      self.assertEqual(c.get(f"/api/projects/{pid}",headers=other).status_code,404)
+      for provider,model in (("groq",GROQ),("openrouter",OPENROUTER)):
+        r=c.post("/api/ai/providers/"+provider,headers=h,json={"key":"fixture-key-not-real","models":[model],"enabled":True,"free_attested":True,"rpm":20,"rpd":50})
+        self.assertEqual(r.status_code,200,r.text)
+        result=job(c,h,{"operation":"idea","category":"suspense","target":provider})
+        self.assertEqual(result["provider"],provider);self.assertEqual(result["production"],IDEA)
+      self.assertNotIn("fixture-key-not-real",c.get("/api/ai/providers",headers=h).text)
+      self.assertFalse(any(p["configured"] for p in c.get("/api/ai/providers",headers=other).json()["providers"] if "configured" in p))
+      self.assertEqual(seen,["api.groq.com","openrouter.ai"])
+      req={"category":"suspense","theme":"Farol","duration":45,"parts":3,"narrator":"pm_santa","genre":"suspense","target":"groq"}
+      source=" ".join(["Alguém desligou a luz."]*3)
+      o=job(c,h,{**req,"operation":"outline","script":source})["production"]
+      episodes=[]
+      for i,plan in enumerate(o["episodes"]):
+        board=job(c,h,{**req,"operation":"episode","outline":o,"episode":i})["production"]
+        self.assertEqual(board["cast"],o["cast"])
+        episodes.append({"id":"episode-"+str(i+1),"plan":plan,"board":board,"approved":i==0})
+      manifest={"version":1,"category":"suspense","duration":45,"seed":5,"outline":o,"episodes":episodes}
+      r=c.post("/api/production/series",headers=h,json={"manifest":manifest});self.assertEqual(r.status_code,201,r.text)
+      saved=r.json();ident=saved["id"]
+      self.assertEqual(c.get("/api/production/series/"+ident,headers=other).status_code,404)
+      regenerated=job(c,h,{**req,"operation":"scene","outline":o,"episode":1,"board":episodes[1]["board"],"scene":0})["production"]
+      self.assertEqual(regenerated["scenes"][1],episodes[1]["board"]["scenes"][1])
+      episodes[1]["board"]=regenerated
+      r=c.post("/api/production/series/"+ident,headers=h,json={"manifest":manifest,"revision":1});self.assertEqual(r.status_code,200,r.text)
+      self.assertEqual(c.get("/api/production/series/"+ident,headers=h).json()["manifest"]["episodes"][0],saved["manifest"]["episodes"][0])
+      self.assertEqual(c.post("/api/production/series/"+ident,headers=h,json={"manifest":manifest,"revision":1}).status_code,409)
+      with psycopg.connect(ADMIN) as db:
+        self.assertTrue(all(b"fixture-key-not-real" not in bytes(row[0]) for row in db.execute("SELECT secret FROM byok_provider_config")))
+        db.execute("UPDATE account_sessions SET expires_at=now()-interval '1 second' WHERE account_id=%s",(uid,))
+      self.assertEqual(c.get("/api/auth/status",headers=h).status_code,401)
+      login=c.post("/api/auth/login",headers={"Origin":WEB},json={"username":"owner","password":PASS})
+      new=headers(login.json()["token"],WEB)
+      self.assertEqual(c.get("/api/production/series/"+ident,headers=new).status_code,200)
+      self.assertEqual(c.post("/api/auth/logout",headers=new,json={}).status_code,200)
+      self.assertEqual(c.get("/api/auth/status",headers=new).status_code,401)
+    print("PASS: actual API, PostgreSQL, queue, migration, CORS, BYOK encryption, three episodes, isolation, expiration and logout. Provider HTTP fixtures only.")
