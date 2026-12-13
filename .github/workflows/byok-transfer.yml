@@ -1,0 +1,33 @@
+name: Transfer approved BYOK release data
+on:
+  push:
+    branches: [feat/byok-accounts]
+    paths: [deploy/byok-request.txt]
+permissions:
+  contents: read
+concurrency:
+  group: oracle-ai-video-ops
+  cancel-in-progress: false
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Package data and transfer to explicitly authorized operation
+        env:
+          SSH_KEY: ${{ secrets.VM_OPS_SSH_KEY }}
+          SSH_HOST_KEY: ${{ secrets.VM_OPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$tmp/key"
+          printf '%s\n' "$SSH_HOST_KEY" > "$tmp/known_hosts"
+          unset SSH_KEY SSH_HOST_KEY
+          bash deploy/build-byok-bundle.sh
+          ssh -F /dev/null -T -i "$tmp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 ai-video-ops@137.131.243.114 byok-v1 < /tmp/byok-release.tar
+          curl -fsS --max-time 10 https://137-131-243-114.sslip.io/ready

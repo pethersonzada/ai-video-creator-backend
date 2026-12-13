@@ -2,6 +2,7 @@ name: Queue integration tests
 on:
   push:
     branches: [feat/byok-accounts]
+    paths-ignore: [deploy/byok-request.txt]
 permissions:
   contents: read
 jobs:
@@ -42,3 +43,5 @@ jobs:
               db.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO byok_runtime")
           PY
           DATABASE_URL=postgresql://byok_runtime:test-runtime@127.0.0.1:5432/ai_video_test?sslmode=disable /tmp/queue-venv/bin/python -m unittest discover -s tests -v
+      - name: Build deterministic deployment data after tests
+        run: bash deploy/build-byok-bundle.sh
