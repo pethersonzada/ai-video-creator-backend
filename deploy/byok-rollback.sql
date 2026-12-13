@@ -1,0 +1,11 @@
+BEGIN;
+DROP TABLE IF EXISTS byok_ratings,byok_cache,byok_calls,byok_provider_config,ai_ratings,ai_cache,ai_calls,ai_provider_config;
+DROP TABLE IF EXISTS video_jobs,account_sessions,account_invites,auth_attempts;
+DROP POLICY IF EXISTS projects_tenant ON projects;
+ALTER TABLE projects DISABLE ROW LEVEL SECURITY;
+ALTER TABLE projects NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE projects DROP COLUMN IF EXISTS account_id;
+DROP TABLE IF EXISTS accounts;
+DROP FUNCTION IF EXISTS app_account();
+REVOKE UPDATE ON projects FROM "ai-video";
+COMMIT;

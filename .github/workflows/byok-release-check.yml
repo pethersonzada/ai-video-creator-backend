@@ -1,0 +1,54 @@
+name: BYOK release rollback and independent hash
+on:
+  push:
+    branches: [release/byok-approved-v1]
+    paths: ['deploy/byok-rollback.sql','deploy/check-byok-release.py','.github/workflows/byok-release-check.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: runner
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: ai_video_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://runner:test-only@127.0.0.1:5432/ai_video_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Independent Python USTAR SHA-256
+        run: |
+          python3 - <<'PY'
+          import tarfile,io,pathlib,hashlib
+          names='app.py accounts.py ai_multi.py jobs.py providers.py requirements.txt 002_video_jobs.sql 003_ai_providers.sql 004_byok.sql'.split()
+          with tarfile.open('/tmp/independent.tar','w',format=tarfile.USTAR_FORMAT) as t:
+              for name in names:
+                  b=pathlib.Path(name).read_bytes()
+                  i=tarfile.TarInfo(name); i.size=len(b); i.mode=0o644; i.mtime=1577836800
+                  t.addfile(i,io.BytesIO(b))
+          digest=hashlib.sha256(pathlib.Path('/tmp/independent.tar').read_bytes()).hexdigest()
+          print('Independent SHA-256:',digest)
+          assert digest=='ff8532ca4708e513f06a8f95e2bb9c1425c25c0857016577046e943c97f6c519'
+          PY
+          bash deploy/build-byok-bundle.sh
+          cmp /tmp/independent.tar /tmp/byok-release.tar
+          echo 'PASS: independent TAR identical'
+      - name: Exact previous backend and reversible schema
+        run: |
+          git show 4ebed7caf2958bb484f158cc65646f9c81cd9416:app.py > /tmp/legacy-app.py
+          python3 -m venv /tmp/release-check
+          /tmp/release-check/bin/pip install -q -r requirements.txt
+          /tmp/release-check/bin/python deploy/check-byok-release.py
