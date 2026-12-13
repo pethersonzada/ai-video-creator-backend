@@ -39,3 +39,13 @@ class ProductionTest(unittest.TestCase):
         self.assertIn("Farol antigo",seen[0]["messages"][1]["content"])
         service.generate({"production":{"operation":"idea","category":"science"}},lambda:False)
         self.assertEqual(len(seen),2)
+
+    def test_scene_regeneration_cannot_change_other_scenes(self):
+        from production import assert_scene
+        from cinema_direction import DirectionBoard
+        o=Outline.model_validate(outline())
+        req=Request(operation="scene",category="suspense",theme="Farol",duration=45,outline=o,episode=0,scene=0,board=DirectionBoard.model_validate(sample()))
+        valid=sample();valid["scenes"][0]["shots"][0]["camera"]["side"]=.4
+        assert_scene(DirectionBoard.model_validate(valid),req)
+        valid["scenes"][1]["shots"][0]["camera"]["side"]=.2
+        with self.assertRaises(ValueError):assert_scene(DirectionBoard.model_validate(valid),req)

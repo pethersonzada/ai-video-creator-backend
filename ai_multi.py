@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, SecretStr
 from psycopg.types.json import Jsonb
 from providers import Cancelled
 from cinema_direction import DirectionBoard
-from production import IDEA, SERIES, Idea, Outline, Request as ProductionRequest, prompts, assert_outline, assert_episode
+from production import IDEA, SERIES, Idea, Outline, Request as ProductionRequest, prompts, assert_outline, assert_episode, assert_scene
 
 MODELS={
  "groq":("openai/gpt-oss-20b","openai/gpt-oss-120b"),
@@ -313,13 +313,14 @@ class Orchestrator:
         if code!=200:raise AIError("request_rejected")
     def generate_production(self, request, cancelled):
         req=ProductionRequest.model_validate(request["production"])
-        contract={"idea":IDEA,"outline":SERIES,"episode":CINEMA}[req.operation]
+        contract={"idea":IDEA,"outline":SERIES,"episode":CINEMA,"scene":CINEMA}[req.operation]
         # No cached surprises; each explicit request consumes at most three reviewed calls.
         for p,m in self.store.candidates()[:3]:
             try:
                 data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
                 if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
                 if req.operation=="episode":assert_episode(DirectionBoard.model_validate(data),req.outline,req.episode,req.duration)
+                if req.operation=="scene":assert_scene(DirectionBoard.model_validate(data),req)
                 return {"production":data,"operation":req.operation,"provider":p,"model":m,"budget_usd":0,
                         "factual_status":"unverified" if req.category in ("science","curiosities","history","technology","education") else "fiction"}
             except (AIError,ValueError):
