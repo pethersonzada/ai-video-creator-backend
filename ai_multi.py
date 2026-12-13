@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+import base64
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from psycopg.types.json import Jsonb
 from providers import Cancelled
@@ -111,10 +113,25 @@ def make_prompt(theme,duration,stage,previous=None):
                "revisao":"Revise coerência, originalidade, duração e ações; devolva versão final."}[stage]},ensure_ascii=False)}]
 
 class Store:
-    def __init__(self,connect):self.connect=connect
+    def __init__(self,connect,account_id):
+        self.connect=connect
+        self.account_id=account_id
     def cipher(self):
-        try:return Fernet(os.environ["AI_CREDENTIAL_KEY"].encode())
+        try:
+            key=base64.b64decode(os.environ["BYOK_MASTER_KEY"],validate=True)
+            if len(key)!=32:raise ValueError()
+            return AESGCM(key)
         except (KeyError,ValueError):raise AIError("credential_store_unconfigured") from None
+    def aad(self,provider):
+        return ("byok:v1:"+str(self.account_id)+":"+provider).encode()
+    def encrypt(self,provider,value):
+        nonce=os.urandom(12)
+        return b"\x01"+nonce+self.cipher().encrypt(nonce,value.encode(),self.aad(provider))
+    def decrypt(self,provider,value):
+        value=bytes(value)
+        if len(value)<30 or value[0]!=1:raise AIError("credential_unreadable")
+        try:return self.cipher().decrypt(value[1:13],value[13:],self.aad(provider)).decode()
+        except (InvalidTag,UnicodeError):raise AIError("credential_unreadable") from None
     def config(self,provider,s):
         if provider not in MODELS:raise AIError("provider_disabled")
         for model in s.models:guard_model(provider,model)
@@ -128,26 +145,33 @@ class Store:
             except ValueError:raise AIError("trial_expiry_invalid") from None
         if s.enabled and not s.free_attested:raise AIError("free_account_confirmation_required")
         with self.connect() as db:
-            old=db.execute("SELECT secret FROM ai_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
+            old=db.execute("SELECT secret FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
             if s.key:
                 if any(c.isspace() for c in s.key) or len(s.key)<12:raise AIError("invalid_key")
-                secret=self.cipher().encrypt(s.key.encode())
+                secret=self.encrypt(provider,s.key)
             elif old:secret=old[0]
             else:raise AIError("key_required")
-            db.execute("""INSERT INTO ai_provider_config(provider,secret,models,enabled,free_attested,trial_until,rpm,rpd)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(provider) DO UPDATE SET secret=excluded.secret,models=excluded.models,
+            if s.key:db.execute("DELETE FROM byok_cache")
+            db.execute("""INSERT INTO byok_provider_config(provider,secret,models,enabled,free_attested,trial_until,rpm,rpd)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id,provider) DO UPDATE SET secret=excluded.secret,models=excluded.models,
             enabled=excluded.enabled,free_attested=excluded.free_attested,trial_until=excluded.trial_until,rpm=excluded.rpm,rpd=excluded.rpd,
             failures=0,blocked_until=NULL,updated_at=now()""",(provider,secret,Jsonb(s.models),s.enabled,s.free_attested,expiry,s.rpm,s.rpd))
     def delete(self,provider):
-        with self.connect() as db:db.execute("DELETE FROM ai_provider_config WHERE provider=%s",(provider,))
+        with self.connect() as db:
+            db.execute("DELETE FROM byok_provider_config WHERE provider=%s",(provider,))
+            db.execute("DELETE FROM byok_cache")
+    def history(self):
+        with self.connect() as db:
+            rows=db.execute('SELECT provider,model,stage,status,input_tokens,output_tokens,latency_ms,created_at FROM byok_calls ORDER BY id DESC LIMIT 100').fetchall()
+        return [dict(zip(('provider','model','stage','status','input_tokens','output_tokens','latency_ms','created_at'),r)) for r in rows]
     def status(self):
         with self.connect() as db:
             rows=db.execute("""SELECT p.provider,p.models,p.enabled,p.free_attested,p.trial_until,p.rpm,p.rpd,p.blocked_until,
-              (SELECT count(*) FROM ai_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day'),
-              (SELECT coalesce(sum(input_tokens),0) FROM ai_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day'),
-              (SELECT coalesce(sum(output_tokens),0) FROM ai_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day')
-              FROM ai_provider_config p""").fetchall()
-            ratings=db.execute("SELECT provider,model,avg((narrative+coherence+creativity)/3.0),count(*) FROM ai_ratings GROUP BY provider,model").fetchall()
+              (SELECT count(*) FROM byok_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day'),
+              (SELECT coalesce(sum(input_tokens),0) FROM byok_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day'),
+              (SELECT coalesce(sum(output_tokens),0) FROM byok_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day')
+              FROM byok_provider_config p""").fetchall()
+            ratings=db.execute("SELECT provider,model,avg((narrative+coherence+creativity)/3.0),count(*) FROM byok_ratings GROUP BY provider,model").fetchall()
         saved={r[0]:dict(zip(("models","enabled","free_attested","trial_until","rpm","rpd","blocked_until","calls24h","input24h","output24h"),r[1:])) for r in rows}
         return {"budget_usd":0,"providers":[{"id":k,"allowed_models":list(v),"configured":k in saved,
             **saved.get(k,{"enabled":False})} for k,v in MODELS.items()]+[{"id":"chatgpt","enabled":False,"reason":"official_authorization_pending","allowed_models":[]}],
@@ -155,11 +179,11 @@ class Store:
     def candidates(self):
         with self.connect() as db:
             rows=db.execute("""SELECT p.provider,p.models,
-              (SELECT count(*) FROM ai_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day') AS used,p.rpd
-              FROM ai_provider_config p WHERE enabled AND free_attested AND (blocked_until IS NULL OR blocked_until<=now())
+              (SELECT count(*) FROM byok_calls c WHERE c.provider=p.provider AND c.created_at>now()-interval '1 day') AS used,p.rpd
+              FROM byok_provider_config p WHERE enabled AND free_attested AND (blocked_until IS NULL OR blocked_until<=now())
               AND (provider<>'cerebras' OR trial_until>now())""").fetchall()
-            ratings=db.execute("SELECT provider,model,avg((narrative+coherence+creativity)/3.0) FROM ai_ratings GROUP BY provider,model").fetchall()
-            health=db.execute("SELECT provider,model,avg(CASE WHEN status='ok' THEN 1.0 ELSE 0.0 END),avg(latency_ms) FILTER(WHERE status='ok') FROM ai_calls WHERE created_at>now()-interval '7 days' AND status NOT IN ('started','cancelled') GROUP BY provider,model").fetchall()
+            ratings=db.execute("SELECT provider,model,avg((narrative+coherence+creativity)/3.0) FROM byok_ratings GROUP BY provider,model").fetchall()
+            health=db.execute("SELECT provider,model,avg(CASE WHEN status='ok' THEN 1.0 ELSE 0.0 END),avg(latency_ms) FILTER(WHERE status='ok') FROM byok_calls WHERE created_at>now()-interval '7 days' AND status NOT IN ('started','cancelled') GROUP BY provider,model").fetchall()
         grades={(a,b):float(c) for a,b,c in ratings}
         signals={(a,b):(float(c),float(d or 35000)) for a,b,c,d in health}
         capacity={p:(limit-used)/limit for p,models,used,limit in rows}
@@ -168,41 +192,42 @@ class Store:
     def reserve(self,p,m,stage):
         guard_model(p,m)
         with self.connect() as db:
-            row=db.execute("SELECT secret,models,enabled,free_attested,trial_until,rpm,rpd,blocked_until FROM ai_provider_config WHERE provider=%s FOR UPDATE",(p,)).fetchone()
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(str(self.account_id),))
+            row=db.execute("SELECT secret,models,enabled,free_attested,trial_until,rpm,rpd,blocked_until FROM byok_provider_config WHERE provider=%s FOR UPDATE",(p,)).fetchone()
             now=datetime.now(timezone.utc)
             if not row or m not in row[1] or not row[2] or not row[3]:raise AIError("provider_disabled")
             if p=="cerebras" and (not row[4] or row[4]<=now):raise AIError("trial_expired")
             if row[7] and row[7]>now:raise AIError("circuit_open")
-            minute,day=db.execute("SELECT count(*) FILTER(WHERE created_at>now()-interval '1 minute'),count(*) FROM ai_calls WHERE provider=%s AND created_at>now()-interval '1 day'",(p,)).fetchone()
-            if minute>=row[5] or day>=row[6]:raise AIError("local_quota")
-            try:key=self.cipher().decrypt(bytes(row[0])).decode()
-            except InvalidToken:raise AIError("credential_unreadable") from None
-            id=db.execute("INSERT INTO ai_calls(provider,model,stage) VALUES(%s,%s,%s) RETURNING id",(p,m,stage)).fetchone()[0]
+            minute,day=db.execute("SELECT count(*) FILTER(WHERE created_at>now()-interval '1 minute'),count(*) FROM byok_calls WHERE provider=%s AND created_at>now()-interval '1 day'",(p,)).fetchone()
+            total=db.execute("SELECT count(*) FROM byok_calls WHERE created_at>now()-interval '1 day'").fetchone()[0]
+            if minute>=row[5] or day>=row[6] or total>=60:raise AIError("local_quota")
+            key=self.decrypt(p,row[0])
+            id=db.execute("INSERT INTO byok_calls(provider,model,stage) VALUES(%s,%s,%s) RETURNING id",(p,m,stage)).fetchone()[0]
         return id,key
     def finish(self,id,p,status,elapsed,usage=None,delay=0):
         usage=usage or {}
         def integer(k):
             v=usage.get(k);return v if type(v)is int and 0<=v<10000000 else None
         with self.connect() as db:
-            db.execute("UPDATE ai_calls SET status=%s,latency_ms=%s,input_tokens=%s,output_tokens=%s WHERE id=%s",(status,elapsed,integer("prompt_tokens"),integer("completion_tokens"),id))
+            db.execute("UPDATE byok_calls SET status=%s,latency_ms=%s,input_tokens=%s,output_tokens=%s WHERE id=%s",(status,elapsed,integer("prompt_tokens"),integer("completion_tokens"),id))
             if status=="ok":
-                db.execute("UPDATE ai_provider_config SET failures=0,blocked_until=NULL WHERE provider=%s",(p,))
+                db.execute("UPDATE byok_provider_config SET failures=0,blocked_until=NULL WHERE provider=%s",(p,))
             elif status in ('billing_blocked','price_not_zero'):
-                db.execute("UPDATE ai_provider_config SET enabled=false,failures=failures+1 WHERE provider=%s",(p,))
+                db.execute("UPDATE byok_provider_config SET enabled=false,failures=failures+1 WHERE provider=%s",(p,))
             elif status in ("rate_limit","upstream","network","invalid_storyboard","invalid_json","auth_failed","price_not_zero","model_unavailable","structured_output_unavailable","billing_blocked"):
                 delay=max(delay,900 if status in ("auth_failed","billing_blocked","price_not_zero") else 0)
-                db.execute("""UPDATE ai_provider_config SET failures=failures+1,
+                db.execute("""UPDATE byok_provider_config SET failures=failures+1,
                     blocked_until=CASE WHEN %s>0 THEN now()+%s*interval '1 second'
                      WHEN failures>=2 THEN now()+interval '3 minutes' ELSE blocked_until END WHERE provider=%s""",(delay,delay,p))
     def cached(self,key):
         with self.connect() as db:
-            r=db.execute("SELECT result FROM ai_cache WHERE cache_key=%s AND created_at>now()-interval '7 days'",(key,)).fetchone()
+            r=db.execute("SELECT result FROM byok_cache WHERE cache_key=%s AND created_at>now()-interval '7 days'",(key,)).fetchone()
         return r[0] if r else None
     def cache(self,key,result):
         with self.connect() as db:
-            db.execute("DELETE FROM ai_cache WHERE created_at<now()-interval '7 days'")
-            db.execute("INSERT INTO ai_cache(cache_key,result) VALUES(%s,%s) ON CONFLICT(cache_key) DO UPDATE SET result=excluded.result,created_at=now()",(key,Jsonb(result)))
-            db.execute("DELETE FROM ai_cache WHERE cache_key IN (SELECT cache_key FROM ai_cache ORDER BY created_at DESC OFFSET 500)")
+            db.execute("DELETE FROM byok_cache WHERE created_at<now()-interval '7 days'")
+            db.execute("INSERT INTO byok_cache(cache_key,result) VALUES(%s,%s) ON CONFLICT(account_id,cache_key) DO UPDATE SET result=excluded.result,created_at=now()",(key,Jsonb(result)))
+            db.execute("DELETE FROM byok_cache WHERE cache_key IN (SELECT cache_key FROM byok_cache ORDER BY created_at DESC OFFSET 500)")
 
 class Orchestrator:
     id="multi"

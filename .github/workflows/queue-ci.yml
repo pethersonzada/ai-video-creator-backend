@@ -1,7 +1,7 @@
 name: Queue integration tests
 on:
   push:
-    branches: [feat/multiprovider-zero]
+    branches: [feat/byok-accounts]
 permissions:
   contents: read
 jobs:
@@ -35,7 +35,10 @@ jobs:
           import os,psycopg
           from pathlib import Path
           with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True) as db:
-              for path in ["001_projects.sql","002_video_jobs.sql","003_ai_providers.sql"]:
+              for path in ["001_projects.sql","002_video_jobs.sql","003_ai_providers.sql","004_byok.sql"]:
                   db.execute(Path(path).read_text())
+              db.execute("CREATE ROLE byok_runtime LOGIN PASSWORD 'test-runtime' NOSUPERUSER NOBYPASSRLS")
+              db.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON accounts,account_sessions,account_invites,auth_attempts,projects,video_jobs,byok_provider_config,byok_calls,byok_cache,byok_ratings TO byok_runtime")
+              db.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO byok_runtime")
           PY
-          /tmp/queue-venv/bin/python -m unittest discover -s tests -v
+          DATABASE_URL=postgresql://byok_runtime:test-runtime@127.0.0.1:5432/ai_video_test?sslmode=disable /tmp/queue-venv/bin/python -m unittest discover -s tests -v

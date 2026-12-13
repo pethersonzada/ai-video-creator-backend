@@ -12,8 +12,10 @@ def snapshot(row):
     return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt"),row))
 
 class Queue:
-    def __init__(self, connect, providers=None):
+    def __init__(self, connect, providers=None, tenant=None, multi_factory=None):
         self.connect = connect
+        self.tenant = tenant
+        self.multi_factory = multi_factory
         self.providers = ACTIVE if providers is None else providers
         self.stop = threading.Event()
         self.wake = threading.Event()
@@ -32,32 +34,34 @@ class Queue:
         if self.thread:
             self.thread.join(timeout=5)
 
-    def create(self, provider, model, request):
-        if provider not in self.providers:
+    def create(self, account_id, provider, model, request):
+        if provider not in self.providers and not (provider=='multi' and self.multi_factory):
             raise ValueError("provider_disabled")
         job_id = uuid.uuid4()
         with self.connect() as db:
             db.execute('SELECT pg_advisory_xact_lock(4210883)')
             if db.execute("SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')").fetchone()[0]>=8:
                 raise AIError('queue_full')
+            if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND status IN ('queued','running','cancel_requested')",(account_id,)).fetchone()[0]>=2:raise AIError('account_queue_full')
+            if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND created_at>now()-interval '1 day'",(account_id,)).fetchone()[0]>=30:raise AIError('account_job_limit')
             row = db.execute(
-                "INSERT INTO video_jobs (id,provider,model,request,status) VALUES (%s,%s,%s,%s,'queued') RETURNING "+FIELDS,
-                (job_id,provider,model,Jsonb(request))).fetchone()
+                "INSERT INTO video_jobs (id,account_id,provider,model,request,status) VALUES (%s,%s,%s,%s,%s,'queued') RETURNING "+FIELDS,
+                (job_id,account_id,provider,model,Jsonb(request))).fetchone()
         self.wake.set()
         return snapshot(row)
 
-    def list(self):
-        with self.connect() as db:
+    def list(self,account_id):
+        with self.tenant(account_id) as db:
             rows = db.execute("SELECT "+FIELDS+" FROM video_jobs ORDER BY created_at DESC LIMIT 50").fetchall()
         return [snapshot(r) for r in rows]
 
-    def get(self, job_id):
-        with self.connect() as db:
+    def get(self,account_id,job_id):
+        with self.tenant(account_id) as db:
             row = db.execute("SELECT "+FIELDS+",result FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
         return {**snapshot(row[:-1]),"result":row[-1]} if row else None
 
-    def cancel(self, job_id):
-        with self.connect() as db:
+    def cancel(self,account_id,job_id):
+        with self.tenant(account_id) as db:
             row = db.execute(
                 "UPDATE video_jobs SET status=CASE WHEN status='queued' THEN 'cancelled' WHEN status='running' THEN 'cancel_requested' ELSE status END,updated_at=now() WHERE id=%s RETURNING "+FIELDS,
                 (job_id,)).fetchone()
@@ -84,7 +88,7 @@ class Queue:
                 )
                 UPDATE video_jobs j SET status='running',updated_at=now()
                 FROM candidate WHERE j.id=candidate.id
-                RETURNING j.id,j.provider,j.request
+                RETURNING j.id,j.provider,j.request,j.account_id
             """).fetchone()
 
     def finish(self, job_id, status, result=None, error=None):
@@ -101,8 +105,8 @@ class Queue:
         row = self.claim()
         if row is None:
             return False
-        job_id,provider,request = row
-        adapter = self.providers.get(provider)
+        job_id,provider,request,account_id = row
+        adapter = self.multi_factory(account_id) if provider=='multi' and self.multi_factory else self.providers.get(provider)
         if adapter is None:
             self.finish(job_id,"failed",error="provider_disabled")
             return True

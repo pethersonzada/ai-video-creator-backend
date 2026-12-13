@@ -4,6 +4,7 @@ import os
 import secrets
 import uuid
 from jobs import Queue
+from accounts import Accounts, Login, Register
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
 from contextlib import asynccontextmanager, contextmanager
@@ -29,9 +30,8 @@ async def lifespan(app):
         kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
     pool.open()
     try:
-        store = Store(connect)
         from providers import ACTIVE
-        queue = Queue(connect, {**ACTIVE, 'multi':Orchestrator(store)})
+        queue = Queue(worker_connect, ACTIVE, tenant=tenant_connect, multi_factory=lambda uid:Orchestrator(store_for(uid)))
         queue.start()
         yield
     finally:
@@ -71,6 +71,14 @@ class LimitBody:
             return await receive()
         return await self.app(scope, replay, send)
 
+@app.middleware('http')
+async def no_cache(request,call_next):
+    response=await call_next(request)
+    if request.url.path.startswith('/api/'):
+        response.headers['Cache-Control']='no-store'
+        response.headers['Pragma']='no-cache'
+    return response
+
 app.add_middleware(LimitBody)
 app.add_middleware(
     CORSMiddleware,
@@ -79,12 +87,25 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-def owner(authorization: str = Header(default="")):
-    secret = os.getenv("OWNER_TOKEN", "")
-    if len(secret) < 32:
-        raise HTTPException(503, "Acesso privado ainda não configurado.")
-    if not secrets.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
-        raise HTTPException(401, "Autenticação necessária.")
+def account(authorization: str = Header(default="")):
+    return Accounts(connect).authenticate(authorization)
+
+@app.post("/api/auth/register",status_code=201)
+def register(req:Register):
+    return Accounts(connect).register(req)
+
+@app.post("/api/auth/login")
+def login(req:Login):
+    return Accounts(connect).login(req)
+
+@app.post("/api/auth/logout")
+def logout(user=Depends(account)):
+    Accounts(connect).logout(user)
+    return {"ok":True}
+
+@app.post("/api/auth/invite")
+def invite(user=Depends(account)):
+    return Accounts(connect).invite(user)
 
 @contextmanager
 def connect():
@@ -95,6 +116,21 @@ def connect():
             yield db
     except (PoolTimeout, psycopg.Error):
         raise HTTPException(503, "Banco indisponível.") from None
+
+@contextmanager
+def tenant_connect(uid):
+    with connect() as db:
+        db.execute("SELECT set_config('app.account_id',%s,true)",(str(uid),))
+        yield db
+
+@contextmanager
+def worker_connect():
+    with connect() as db:
+        db.execute("SELECT set_config('app.worker','yes',true)")
+        yield db
+
+def store_for(uid):
+    return Store(lambda:tenant_connect(uid),uid)
 
 class Project(BaseModel):
     title: str = Field(min_length=1, max_length=160)
@@ -114,40 +150,42 @@ def ready():
         raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
     return {"status": "ready"}
 
-@app.get("/api/auth/status", dependencies=[Depends(owner)])
-def status():
-    return {"owner": True, "chatgpt": "disabled", "storyboardImport": True}
+@app.get("/api/auth/status")
+def status(user=Depends(account)):
+    return {"username":user['username'],"admin":user['admin'], "chatgpt": "disabled", "storyboardImport": True}
 
-@app.get("/api/models", dependencies=[Depends(owner)])
-def models():
+@app.get("/api/models")
+def models(user=Depends(account)):
     return []
 
-@app.post("/api/projects", status_code=201, dependencies=[Depends(owner)])
-def create(project: Project):
+@app.post("/api/projects", status_code=201)
+def create(project: Project,user=Depends(account)):
     board = project.storyboard
     try:
         validate_storyboard(board)
     except InvalidStoryboard as exc:
         raise HTTPException(422,str(exc)) from None
-    with connect() as db:
+    with tenant_connect(user['id']) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))",(str(user['id']),))
+        if db.execute('SELECT count(*) FROM projects').fetchone()[0]>=200:raise HTTPException(429,'Limite de projetos.')
         row = db.execute(
-            "INSERT INTO projects (title, storyboard) VALUES (%s, %s) RETURNING id",
-            (project.title, Jsonb(board, dumps=lambda value: json.dumps(value, allow_nan=False))),
+            "INSERT INTO projects (account_id,title, storyboard) VALUES (%s,%s, %s) RETURNING id",
+            (user['id'],project.title, Jsonb(board, dumps=lambda value: json.dumps(value, allow_nan=False))),
         ).fetchone()
     return {"id": row[0]}
 
-@app.get("/api/projects", dependencies=[Depends(owner)])
-def projects(before: int | None = None):
-    with connect() as db:
+@app.get("/api/projects")
+def projects(before: int | None = None,user=Depends(account)):
+    with tenant_connect(user['id']) as db:
         rows = db.execute(
             "SELECT id, title, created_at FROM projects WHERE id < %s ORDER BY id DESC LIMIT 50",
             (before if before is not None else 9223372036854775807,),
         ).fetchall()
     return [{"id": row[0], "title": row[1], "createdAt": row[2]} for row in rows]
 
-@app.get("/api/projects/{project_id}", dependencies=[Depends(owner)])
-def project(project_id: int):
-    with connect() as db:
+@app.get("/api/projects/{project_id}")
+def project(project_id: int,user=Depends(account)):
+    with tenant_connect(user['id']) as db:
         row = db.execute("SELECT id, title, storyboard FROM projects WHERE id = %s", (project_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Projeto não encontrado.")
@@ -164,18 +202,18 @@ class JobRequest(BaseModel):
     target: str | None = Field(default=None,max_length=40)
     benchmark: int = Field(default=0,ge=0,le=2)
 
-@app.get("/api/providers", dependencies=[Depends(owner)])
-def providers():
+@app.get("/api/providers")
+def providers(user=Depends(account)):
     return catalog()
 
-@app.post("/api/jobs",status_code=202,dependencies=[Depends(owner)])
-def create_job(job: JobRequest):
+@app.post("/api/jobs",status_code=202)
+def create_job(job: JobRequest,user=Depends(account)):
     if job.provider == "multi":
         if job.mode not in ("economy","quality","auto","benchmark","test") or (job.mode not in ("benchmark","test") and len(job.theme.strip())<3):
             raise HTTPException(422,"Modo ou tema inválido.")
         if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
         req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model}
-        try:return queue.create('multi',None,req)
+        try:return queue.create(user['id'],'multi',None,req)
         except AIError as e:raise HTTPException(429,e.code) from None
     if job.provider != "assisted":
         raise HTTPException(503,"Geração remota desabilitada. Importe um storyboard.")
@@ -183,55 +221,59 @@ def create_job(job: JobRequest):
         raise HTTPException(422,"Validação assistida exige storyboard e não usa modelo.")
     if queue is None:
         raise HTTPException(503,"Fila indisponível.")
-    try:return queue.create("assisted",None,{"storyboard":job.storyboard})
+    try:return queue.create(user["id"],"assisted",None,{"storyboard":job.storyboard})
     except AIError as e:raise HTTPException(429,e.code) from None
 
-@app.get("/api/jobs",dependencies=[Depends(owner)])
-def list_jobs():
-    return queue.list()
+@app.get("/api/jobs")
+def list_jobs(user=Depends(account)):
+    return queue.list(user['id'])
 
-@app.get("/api/jobs/{job_id}",dependencies=[Depends(owner)])
-def get_job(job_id: uuid.UUID):
-    result=queue.get(job_id)
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: uuid.UUID,user=Depends(account)):
+    result=queue.get(user['id'],job_id)
     if result is None:
         raise HTTPException(404,"Tarefa não encontrada.")
     return result
 
-@app.post("/api/jobs/{job_id}/cancel",dependencies=[Depends(owner)])
-def cancel_job(job_id: uuid.UUID):
-    result=queue.cancel(job_id)
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: uuid.UUID,user=Depends(account)):
+    result=queue.cancel(user['id'],job_id)
     if result is None:
         raise HTTPException(404,"Tarefa não encontrada.")
     return result
 
-@app.get("/api/ai/providers",dependencies=[Depends(owner)])
-def ai_status():
-    return Store(connect).status()
+@app.get("/api/ai/providers")
+def ai_status(user=Depends(account)):
+    return store_for(user['id']).status()
 
-@app.post("/api/ai/providers/{provider}",dependencies=[Depends(owner)])
-def ai_config(provider:str,settings:Settings):
-    try:Store(connect).config(provider,settings)
+@app.post("/api/ai/providers/{provider}")
+def ai_config(provider:str,settings:Settings,user=Depends(account)):
+    try:store_for(user['id']).config(provider,settings)
     except AIError as e:raise HTTPException(422,e.code) from None
     return {"ok":True}
 
-@app.post("/api/ai/providers/{provider}/remove",dependencies=[Depends(owner)])
-def ai_remove(provider:str):
-    Store(connect).delete(provider)
+@app.post("/api/ai/providers/{provider}/remove")
+def ai_remove(provider:str,user=Depends(account)):
+    store_for(user['id']).delete(provider)
     return {"ok":True}
 
-@app.get("/api/ai/benchmarks",dependencies=[Depends(owner)])
-def ai_benchmarks():
+@app.get("/api/ai/benchmarks")
+def ai_benchmarks(user=Depends(account)):
     return {"themes":THEMES}
 
-@app.post("/api/ai/benchmarks/{job_id}/rating",dependencies=[Depends(owner)])
-def ai_rating(job_id:uuid.UUID,rating:Rating):
-    job=queue.get(job_id)
+@app.post("/api/ai/benchmarks/{job_id}/rating")
+def ai_rating(job_id:uuid.UUID,rating:Rating,user=Depends(account)):
+    job=queue.get(user['id'],job_id)
     if not job or job["status"]!="succeeded" or job["result"].get("mode")!="benchmark":
         raise HTTPException(422,"Benchmark inválido.")
     if not any(x["valid"] and (x["provider"],x["model"])==(rating.provider,rating.model) for x in job["result"]["results"]):
         raise HTTPException(422,"Modelo não avaliado.")
-    with connect() as db:
-        db.execute("""INSERT INTO ai_ratings(job_id,provider,model,narrative,coherence,creativity) VALUES(%s,%s,%s,%s,%s,%s)
-        ON CONFLICT(job_id,provider,model) DO UPDATE SET narrative=excluded.narrative,coherence=excluded.coherence,creativity=excluded.creativity""",
+    with tenant_connect(user['id']) as db:
+        db.execute("""INSERT INTO byok_ratings(job_id,provider,model,narrative,coherence,creativity) VALUES(%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(account_id,job_id,provider,model) DO UPDATE SET narrative=excluded.narrative,coherence=excluded.coherence,creativity=excluded.creativity""",
         (job_id,rating.provider,rating.model,rating.narrative,rating.coherence,rating.creativity))
     return {"ok":True}
+
+@app.get("/api/ai/usage")
+def ai_usage(user=Depends(account)):
+    return store_for(user['id']).history()
