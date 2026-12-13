@@ -37,6 +37,9 @@ class Queue:
             raise ValueError("provider_disabled")
         job_id = uuid.uuid4()
         with self.connect() as db:
+            db.execute('SELECT pg_advisory_xact_lock(4210883)')
+            if db.execute("SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')").fetchone()[0]>=8:
+                raise AIError('queue_full')
             row = db.execute(
                 "INSERT INTO video_jobs (id,provider,model,request,status) VALUES (%s,%s,%s,%s,'queued') RETURNING "+FIELDS,
                 (job_id,provider,model,Jsonb(request))).fetchone()

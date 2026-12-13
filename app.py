@@ -175,14 +175,16 @@ def create_job(job: JobRequest):
             raise HTTPException(422,"Modo ou tema inválido.")
         if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
         req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model}
-        return queue.create("multi",None,req)
+        try:return queue.create('multi',None,req)
+        except AIError as e:raise HTTPException(429,e.code) from None
     if job.provider != "assisted":
         raise HTTPException(503,"Geração remota desabilitada. Importe um storyboard.")
     if job.model is not None or job.storyboard is None:
         raise HTTPException(422,"Validação assistida exige storyboard e não usa modelo.")
     if queue is None:
         raise HTTPException(503,"Fila indisponível.")
-    return queue.create("assisted",None,{"storyboard":job.storyboard})
+    try:return queue.create("assisted",None,{"storyboard":job.storyboard})
+    except AIError as e:raise HTTPException(429,e.code) from None
 
 @app.get("/api/jobs",dependencies=[Depends(owner)])
 def list_jobs():

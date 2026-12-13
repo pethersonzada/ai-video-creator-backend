@@ -5,7 +5,7 @@ import os
 import time
 import random
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -159,9 +159,12 @@ class Store:
               FROM ai_provider_config p WHERE enabled AND free_attested AND (blocked_until IS NULL OR blocked_until<=now())
               AND (provider<>'cerebras' OR trial_until>now())""").fetchall()
             ratings=db.execute("SELECT provider,model,avg((narrative+coherence+creativity)/3.0) FROM ai_ratings GROUP BY provider,model").fetchall()
+            health=db.execute("SELECT provider,model,avg(CASE WHEN status='ok' THEN 1.0 ELSE 0.0 END),avg(latency_ms) FILTER(WHERE status='ok') FROM ai_calls WHERE created_at>now()-interval '7 days' AND status NOT IN ('started','cancelled') GROUP BY provider,model").fetchall()
         grades={(a,b):float(c) for a,b,c in ratings}
+        signals={(a,b):(float(c),float(d or 35000)) for a,b,c,d in health}
+        capacity={p:(limit-used)/limit for p,models,used,limit in rows}
         return sorted([(p,m) for p,models,used,limit in rows if used<limit for m in models if m in MODELS.get(p,())],
-                      key=lambda x:(-grades.get(x,3),x[0],x[1]))
+                      key=lambda x:(-grades.get(x,3),-signals.get(x,(.5,35000))[0],-capacity[x[0]],signals.get(x,(.5,35000))[1],x[0],x[1]))
     def reserve(self,p,m,stage):
         guard_model(p,m)
         with self.connect() as db:
@@ -184,6 +187,8 @@ class Store:
             db.execute("UPDATE ai_calls SET status=%s,latency_ms=%s,input_tokens=%s,output_tokens=%s WHERE id=%s",(status,elapsed,integer("prompt_tokens"),integer("completion_tokens"),id))
             if status=="ok":
                 db.execute("UPDATE ai_provider_config SET failures=0,blocked_until=NULL WHERE provider=%s",(p,))
+            elif status in ('billing_blocked','price_not_zero'):
+                db.execute("UPDATE ai_provider_config SET enabled=false,failures=failures+1 WHERE provider=%s",(p,))
             elif status in ("rate_limit","upstream","network","invalid_storyboard","invalid_json","auth_failed","price_not_zero","model_unavailable","structured_output_unavailable","billing_blocked"):
                 delay=max(delay,900 if status in ("auth_failed","billing_blocked","price_not_zero") else 0)
                 db.execute("""UPDATE ai_provider_config SET failures=failures+1,
@@ -225,6 +230,7 @@ class Orchestrator:
                         if cancelled():raise Cancelled()
                         buf.extend(chunk)
                         if len(buf)>512000:raise AIError("response_too_large")
+                        if time.monotonic()-start>75:raise AIError('upstream_deadline',True)
                     data=json.loads(buf)
                 usage=data.get("usage") or {}
                 if p=="openrouter" and (data.get("model") not in (m,m.removesuffix(":free")) or Decimal(str(usage.get("cost",0)))!=0):
@@ -237,7 +243,7 @@ class Orchestrator:
                 status="ok";return board,False
         except Cancelled:status="cancelled";raise
         except AIError as e:status=e.code;delay=e.delay;raise
-        except (httpx.HTTPError,ValueError,KeyError,TypeError,IndexError):raise AIError("network",True) from None
+        except (httpx.HTTPError,ValueError,KeyError,TypeError,IndexError,InvalidOperation):raise AIError("network",True) from None
         finally:self.store.finish(id,p,status,round((time.monotonic()-start)*1000),usage,delay)
     @staticmethod
     def check(r):
@@ -256,6 +262,7 @@ class Orchestrator:
         if not candidates:raise AIError("no_available_provider")
         if mode in ("benchmark","test"):
             selected=candidates if mode=="benchmark" else [x for x in candidates if x[0]==request["target"] and x[1]==request["model"]]
+            if not selected:raise AIError('selected_model_unavailable')
             results=[]
             for p,m in selected[:6]:
                 try:
@@ -264,9 +271,9 @@ class Orchestrator:
                 except AIError as e:results.append({"provider":p,"model":m,"valid":False,"error":e.code})
             return {"mode":mode,"theme":theme,"results":results}
         stages=STAGES if mode=="quality" or (mode=="auto" and len(candidates)>=2) else ("completo",)
-        previous=None;trace=[];used=set();attempts=0
+        previous=None;trace=[];used=set();used_providers=set();attempts=0
         for stage in stages:
-            ordered=sorted(self.store.candidates(),key=lambda x:(x in used,candidates.index(x) if x in candidates else 999))
+            ordered=sorted(self.store.candidates(),key=lambda x:(x[0] in used_providers,x in used,candidates.index(x) if x in candidates else 999))
             success=False
             for p,m in ordered:
                 for attempt in range(2):
@@ -276,7 +283,7 @@ class Orchestrator:
                     try:
                         previous,hit=self.call(p,m,stage,make_prompt(theme,duration,stage,previous),cancelled)
                         trace.append({"stage":stage,"provider":p,"model":m,"cache":hit})
-                        used.add((p,m));success=True;break
+                        used.add((p,m));used_providers.add(p);success=True;break
                     except AIError as e:
                         if not e.retry or attempt:break
                         until=time.monotonic()+1+random.random()
@@ -285,4 +292,4 @@ class Orchestrator:
                             time.sleep(.1)
                 if success:break
             if not success:raise AIError("no_available_provider")
-        return {"board":previous,"duration":duration,"mode":mode,"trace":trace,"budget_usd":0}
+        return {"board":previous,"duration":duration,"mode":mode,"trace":trace,"budget_usd":0,"distinct_models":len(used),"distinct_providers":len(used_providers)}

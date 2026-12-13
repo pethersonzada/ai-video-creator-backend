@@ -35,3 +35,47 @@ class TestAI(unittest.TestCase):
       self.assertEqual(result["board"],B)
       self.assertTrue(router.generate({"mode":"economy","theme":"Teste","duration":75},lambda:False)["trace"][0]["cache"])
       c.post("/api/ai/providers/groq/remove",headers=headers)
+
+ def test_fallback_price_gate_and_quality_rotation(self):
+    os.environ["AI_CREDENTIAL_KEY"]=Fernet.generate_key().decode()
+    from app import connect
+    store=Store(connect)
+    groq="openai/gpt-oss-20b";router="openai/gpt-oss-120b:free"
+    with TestClient(app):
+      store.config("groq",Settings(key="fake-groq-key-1234",models=[groq],enabled=True,free_attested=True,rpm=20,rpd=50))
+      store.config("openrouter",Settings(key="fake-router-key-1234",models=[router],enabled=True,free_attested=True,rpm=20,rpd=50))
+      calls=[]
+      def fake(r):
+        calls.append((r.url.host,r.url.path))
+        if "groq.com" in r.url.host:return httpx.Response(429,headers={"retry-after":"120"})
+        if r.url.path.endswith("/models"):
+          return httpx.Response(200,json={"data":[{"id":router,"pricing":{"prompt":"0","completion":"0","request":"0"},"supported_parameters":["structured_outputs"]}]})
+        req=json.loads(r.content);self.assertEqual(req["model"],router)
+        self.assertEqual(req["provider"]["max_price"],{"prompt":0,"completion":0,"request":0})
+        return httpx.Response(200,json={"model":router,"choices":[{"finish_reason":"stop","message":{"content":json.dumps(B)}}],"usage":{"cost":0,"prompt_tokens":12,"completion_tokens":22}})
+      try:
+        o=Orchestrator(store,httpx.MockTransport(fake))
+        # Explicitly exercise 429, then fallback; actual candidate ordering is evidence-based.
+        with self.assertRaisesRegex(AIError,"rate_limit"):
+          o.call("groq",groq,"completo",make_prompt("Fallback",75,"completo"),lambda:False,False)
+        self.assertNotIn(("groq",groq),store.candidates())
+        r=o.generate({"mode":"economy","theme":"Fallback","duration":75},lambda:False)
+        self.assertEqual(r["trace"][0]["provider"],"openrouter")
+        self.assertEqual(len([x for x in calls if "groq.com" in x[0]]),1)
+        store.config("groq",Settings(models=[groq],enabled=True,free_attested=True,rpm=20,rpd=50))
+        def ok(r):
+          if r.url.path.endswith("/models"):return fake(r)
+          req=json.loads(r.content)
+          return httpx.Response(200,json={"model":req["model"],"choices":[{"finish_reason":"stop","message":{"content":json.dumps(B)}}],"usage":{"cost":0,"prompt_tokens":2,"completion_tokens":3}})
+        q=Orchestrator(store,httpx.MockTransport(ok)).generate({"mode":"quality","theme":"Quality rotation","duration":75},lambda:False)
+        self.assertEqual(len(q["trace"]),4)
+        self.assertEqual(q["distinct_providers"],2)
+        self.assertNotEqual(q["trace"][0]["provider"],q["trace"][1]["provider"])
+        def paid(r):
+          if r.url.path.endswith("/models"):return httpx.Response(200,json={"data":[{"id":router,"pricing":{"prompt":"0","completion":"1"},"supported_parameters":["structured_outputs"]}]})
+          self.fail("paid model request was sent")
+        with self.assertRaisesRegex(AIError,"price_not_zero"):
+          Orchestrator(store,httpx.MockTransport(paid)).call("openrouter",router,"completo",make_prompt("Paid",75,"completo"),lambda:False,False)
+        self.assertNotIn(("openrouter",router),store.candidates())
+      finally:
+        store.delete("groq");store.delete("openrouter")
