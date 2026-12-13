@@ -1,4 +1,5 @@
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from render_worker import Ledger, RenderError
@@ -7,12 +8,13 @@ from test_cinema_direction import sample
 class Adapter:
     def render(self,board,profile,output,progress,cancelled):
         assert board["version"]==2
-        progress(1,3)
-        progress(3,3)
-        output.write_bytes(b"fixture-only-not-a-video")
-    def validate(self,output,profile):
-        # Deliberate fixture: production adapter must decode real MP4.
-        return dict(codec="h264",audio="aac",fps=30,width=720,height=1280,decoded=True)
+        progress(0,6)
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-f","lavfi",
+            "-i","color=c=black:s=720x1280:r=30","-f","lavfi","-i","sine=frequency=440:sample_rate=48000",
+            "-t","0.2","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-c:a","aac",str(output)],
+            check=True,timeout=30)
+        output.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:00,150\nTeste.\n")
+        progress(6,6)
 
 class WorkerTest(unittest.TestCase):
     def setUp(self):
@@ -26,11 +28,13 @@ class WorkerTest(unittest.TestCase):
         ident=self.submit()
         second=Ledger(self.dir.name,lambda:self.now)
         self.assertEqual(second.run_one(Adapter()),"completed")
-        self.assertEqual(self.ledger.get("alice",ident)["frames"],3)
+        self.assertEqual(self.ledger.get("alice",ident)["frames"],6)
         self.assertIsNone(second.get("bob",ident))
         with self.assertRaises(RenderError):second.open_result("bob",ident)
         with second.open_result("alice",ident) as stream:
-            self.assertEqual(stream.read(),b"fixture-only-not-a-video")
+            self.assertIn(b"ftyp",stream.read(64))
+        with second.open_result("alice",ident,"srt") as stream:
+            self.assertIn(b"Teste.",stream.read())
         second.path(ident,1).write_bytes(b"x")
         with self.assertRaises(RenderError):second.open_result("alice",ident)
     def test_cancel_and_recovery(self):
@@ -66,8 +70,10 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(self.ledger.cancelled(job["id"],1))
     def test_bad_output_never_downloadable(self):
         class Bad(Adapter):
-            def validate(self,output,profile):
-                return dict(codec="vp9",decoded=True)
+            def render(self,board,profile,output,progress,cancelled):
+                progress(3,3)
+                output.write_bytes(b"not a video")
+                output.with_suffix(".srt").write_text("invalid")
         ident=self.submit()
         self.assertEqual(self.ledger.run_one(Bad()),"failed")
         with self.assertRaises(RenderError):self.ledger.open_result("alice",ident)

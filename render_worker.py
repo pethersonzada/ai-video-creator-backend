@@ -14,6 +14,7 @@ import uuid
 from typing import Protocol
 
 from cinema_direction import DirectionBoard
+from render_media import verify_media
 
 ACTIVE = ("queued", "running", "cancel_requested")
 TERMINAL = ("completed", "failed", "cancelled", "interrupted")
@@ -30,7 +31,6 @@ class RenderError(ValueError):
 class Renderer(Protocol):
     """Trusted installed adapter; never an executable or path supplied by a storyboard."""
     def render(self, board: dict, profile: str, output: Path, progress, cancelled) -> dict: ...
-    def validate(self, output: Path, profile: str) -> dict: ...
 
 class Ledger:
     def __init__(self, root, clock=time.time):
@@ -173,7 +173,13 @@ class Ledger:
                 raise RenderError("cancelled_or_expired")
             if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= MAX_BYTES:
                 raise RenderError("output_limit")
-            validation = adapter.validate(output,job["profile"])
+            with self.tx() as db:
+                row=db.execute("SELECT frames,total FROM tasks WHERE id=?",(ident,)).fetchone()
+            if row["frames"] != row["total"] or not row["total"]:
+                raise RenderError("incomplete_frames")
+            cues=sum(1 for scene in job["board"]["scenes"] for shot in scene["shots"] if shot.get("silence") is None)
+            validation = verify_media(output,job["profile"],row["total"],cues)
+            validation["srt_digest"]=sha256(output.with_suffix(".srt").read_bytes()).hexdigest()
             expected = (1080,1920) if job["profile"]=="cinema-1080" else (720,1280)
             if (validation.get("codec"),validation.get("audio"),validation.get("fps"),
                 validation.get("width"),validation.get("height"),validation.get("decoded")) != (
@@ -193,6 +199,7 @@ class Ledger:
             row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
             if row["attempts"] != attempt or row["state"] not in ("running","cancel_requested"):
                 output.unlink(missing_ok=True)
+                output.with_suffix('.srt').unlink(missing_ok=True)
                 return None
             if row["state"]=="cancel_requested":
                 state,error="cancelled","cancelled"
@@ -204,28 +211,35 @@ class Ledger:
                 state="completed"
             if state!="completed":
                 output.unlink(missing_ok=True)
+                output.with_suffix('.srt').unlink(missing_ok=True)
                 size=digest=validation=None
             else:
                 os.chmod(output,0o600)
+                os.chmod(output.with_suffix('.srt'),0o600)
             db.execute("""UPDATE tasks SET state=?,error=?,bytes=?,digest=?,validation=?,updated=?
                           WHERE id=?""",(state,error,size,digest,json.dumps(validation),self.clock(),ident))
         return state
 
-    def open_result(self, account, ident):
+    def open_result(self, account, ident, kind='mp4'):
+        if kind not in ('mp4','srt'):
+            raise RenderError('invalid_result_kind')
         with self.tx() as db:
             row=db.execute("SELECT * FROM tasks WHERE id=? AND account=? AND state='completed'",(ident,account)).fetchone()
             if not row:
                 raise RenderError("not_found")
             path=self.path(ident,row["attempts"])
+            if kind=='srt':
+                path=path.with_suffix('.srt')
             fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
             stream=os.fdopen(fd,"rb")
             try:
-                if os.fstat(fd).st_size!=row["bytes"]:
+                if kind=='mp4' and os.fstat(fd).st_size!=row["bytes"]:
                     raise RenderError("result_changed")
                 digest=sha256()
                 for chunk in iter(lambda:stream.read(65536),b""):
                     digest.update(chunk)
-                if digest.hexdigest()!=row["digest"]:
+                expected=row['digest'] if kind=='mp4' else json.loads(row['validation'])['srt_digest']
+                if digest.hexdigest()!=expected:
                     raise RenderError("result_changed")
                 stream.seek(0)
                 return stream
