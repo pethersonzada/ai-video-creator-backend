@@ -1,7 +1,7 @@
 name: Queue integration tests
 on:
   push:
-    branches: [feat/persistent-storyboard-queue]
+    branches: [feat/multiprovider-zero]
 permissions:
   contents: read
 jobs:
@@ -35,7 +35,7 @@ jobs:
           import os,psycopg
           from pathlib import Path
           with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True) as db:
-              for path in ["001_projects.sql","002_video_jobs.sql"]:
+              for path in ["001_projects.sql","002_video_jobs.sql","003_ai_providers.sql"]:
                   db.execute(Path(path).read_text())
           PY
           /tmp/queue-venv/bin/python -m unittest discover -s tests -v

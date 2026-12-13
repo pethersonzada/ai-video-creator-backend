@@ -4,11 +4,13 @@ import os
 import secrets
 import uuid
 from jobs import Queue
+from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
 from contextlib import asynccontextmanager, contextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -27,7 +29,9 @@ async def lifespan(app):
         kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
     pool.open()
     try:
-        queue = Queue(connect)
+        store = Store(connect)
+        from providers import ACTIVE
+        queue = Queue(connect, {**ACTIVE, 'multi':Orchestrator(store)})
         queue.start()
         yield
     finally:
@@ -36,6 +40,9 @@ async def lifespan(app):
         pool.close()
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+@app.exception_handler(RequestValidationError)
+async def safe_validation(request, exc):
+    return JSONResponse({'detail':'Dados inválidos.'},status_code=422)
 MAX_BODY = 512 * 1024
 
 class LimitBody:
@@ -151,6 +158,11 @@ class JobRequest(BaseModel):
     provider: str = Field(min_length=1,max_length=40)
     model: str | None = Field(default=None,max_length=120)
     storyboard: dict | None = None
+    mode: str = Field(default="economy",max_length=16)
+    theme: str = Field(default="",max_length=90)
+    duration: int = Field(default=75,ge=45,le=90)
+    target: str | None = Field(default=None,max_length=40)
+    benchmark: int = Field(default=0,ge=0,le=2)
 
 @app.get("/api/providers", dependencies=[Depends(owner)])
 def providers():
@@ -158,6 +170,12 @@ def providers():
 
 @app.post("/api/jobs",status_code=202,dependencies=[Depends(owner)])
 def create_job(job: JobRequest):
+    if job.provider == "multi":
+        if job.mode not in ("economy","quality","auto","benchmark","test") or (job.mode not in ("benchmark","test") and len(job.theme.strip())<3):
+            raise HTTPException(422,"Modo ou tema inválido.")
+        if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
+        req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model}
+        return queue.create("multi",None,req)
     if job.provider != "assisted":
         raise HTTPException(503,"Geração remota desabilitada. Importe um storyboard.")
     if job.model is not None or job.storyboard is None:
@@ -183,3 +201,35 @@ def cancel_job(job_id: uuid.UUID):
     if result is None:
         raise HTTPException(404,"Tarefa não encontrada.")
     return result
+
+@app.get("/api/ai/providers",dependencies=[Depends(owner)])
+def ai_status():
+    return Store(connect).status()
+
+@app.post("/api/ai/providers/{provider}",dependencies=[Depends(owner)])
+def ai_config(provider:str,settings:Settings):
+    try:Store(connect).config(provider,settings)
+    except AIError as e:raise HTTPException(422,e.code) from None
+    return {"ok":True}
+
+@app.post("/api/ai/providers/{provider}/remove",dependencies=[Depends(owner)])
+def ai_remove(provider:str):
+    Store(connect).delete(provider)
+    return {"ok":True}
+
+@app.get("/api/ai/benchmarks",dependencies=[Depends(owner)])
+def ai_benchmarks():
+    return {"themes":THEMES}
+
+@app.post("/api/ai/benchmarks/{job_id}/rating",dependencies=[Depends(owner)])
+def ai_rating(job_id:uuid.UUID,rating:Rating):
+    job=queue.get(job_id)
+    if not job or job["status"]!="succeeded" or job["result"].get("mode")!="benchmark":
+        raise HTTPException(422,"Benchmark inválido.")
+    if not any(x["valid"] and (x["provider"],x["model"])==(rating.provider,rating.model) for x in job["result"]["results"]):
+        raise HTTPException(422,"Modelo não avaliado.")
+    with connect() as db:
+        db.execute("""INSERT INTO ai_ratings(job_id,provider,model,narrative,coherence,creativity) VALUES(%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(job_id,provider,model) DO UPDATE SET narrative=excluded.narrative,coherence=excluded.coherence,creativity=excluded.creativity""",
+        (job_id,rating.provider,rating.model,rating.narrative,rating.coherence,rating.creativity))
+    return {"ok":True}

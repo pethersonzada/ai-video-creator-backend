@@ -4,6 +4,7 @@ import threading
 import uuid
 from psycopg.types.json import Jsonb
 from providers import ACTIVE, Cancelled, InvalidStoryboard
+from ai_multi import AIError
 
 log = logging.getLogger("ai_video.jobs")
 FIELDS = "id,provider,model,status,error_code,created_at,updated_at"
@@ -109,6 +110,8 @@ class Queue:
             self.finish(job_id,"succeeded",result)
         except Cancelled:
             self.finish(job_id,"interrupted" if self.stop.is_set() else "cancelled")
+        except AIError as e:
+            self.finish(job_id,'failed',error=e.code)
         except InvalidStoryboard:
             self.finish(job_id,"failed",error="invalid_storyboard")
         except Exception:
