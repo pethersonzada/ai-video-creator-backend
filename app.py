@@ -22,9 +22,13 @@ async def lifespan(app):
         timeout=4, max_idle=60, num_workers=1, open=False,
         kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
     pool.open()
+    queue.start()
     try:
         yield
     finally:
+        queue.stop.set()
+        if queue.worker:
+            queue.worker.join(timeout=27)
         pool.close()
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -138,6 +142,8 @@ def project(project_id: int):
         raise HTTPException(404, "Projeto não encontrado.")
     return dict(zip(("id", "title", "storyboard"), row))
 
-@app.post("/api/jobs", dependencies=[Depends(owner)])
-def create_job():
-    raise HTTPException(503, "Geração remota desabilitada. Importe um storyboard.")
+from ai_queue import Queue
+
+queue = Queue(connect, owner)
+app.include_router(queue.router)
+
