@@ -6,7 +6,7 @@ on:
         description: Operacao autorizada
         required: true
         type: choice
-        options: [diagnostic, swap, infra-v1]
+        options: [diagnostic, swap, infra-v1, byok-v1]
   push:
     branches: [main]
     paths: [deploy/ops-request.txt]
@@ -39,17 +39,17 @@ jobs:
           else
             operation="$MANUAL_OPERATION"
           fi
-          case "$operation" in diagnostic|swap|infra-v1) ;; *) echo 'Operacao nao autorizada'; exit 1;; esac
+          case "$operation" in diagnostic|swap|infra-v1|byok-v1) ;; *) echo 'Operacao nao autorizada'; exit 1;; esac
           [[ -n "$SSH_KEY" && -n "$SSH_HOST_KEY" ]] || { echo 'Configure os dois secrets de deploy.'; exit 1; }
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           umask 077
           printf '%s\n' "$SSH_KEY" > "$tmp/key"
           printf '%s\n' "$SSH_HOST_KEY" > "$tmp/known_hosts"
-          if [[ "$operation" == infra-v1 ]]; then
+          if [[ "$operation" == infra-v1 || "$operation" == byok-v1 ]]; then
             curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" \
               -H 'Accept: application/vnd.github.raw+json' \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/deploy/infra-v1.sh?ref=$GITHUB_SHA" > "$tmp/infra.sh"
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/deploy/$operation.sh?ref=$GITHUB_SHA" > "$tmp/infra.sh"
             bash -n "$tmp/infra.sh"
             sha256sum "$tmp/infra.sh"
           else
@@ -61,7 +61,7 @@ jobs:
             -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
             -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             ai-video-ops@137.131.243.114 "$operation" < "$tmp/infra.sh"
-          if [[ "$operation" == infra-v1 ]]; then
+          if [[ "$operation" == infra-v1 || "$operation" == byok-v1 ]]; then
             echo "=== External TLS verification ==="
             for i in {1..12}; do
               if curl -fsS --max-time 5 https://137-131-243-114.sslip.io/ready; then

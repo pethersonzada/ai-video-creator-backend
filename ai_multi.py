@@ -133,6 +133,7 @@ class Store:
         try:return self.cipher().decrypt(value[1:13],value[13:],self.aad(provider)).decode()
         except (InvalidTag,UnicodeError):raise AIError("credential_unreadable") from None
     def config(self,provider,s):
+        key=s.key.get_secret_value()
         if provider not in MODELS:raise AIError("provider_disabled")
         for model in s.models:guard_model(provider,model)
         if len(set(s.models))!=len(s.models):raise AIError("duplicate_model")
@@ -146,13 +147,12 @@ class Store:
         if s.enabled and not s.free_attested:raise AIError("free_account_confirmation_required")
         with self.connect() as db:
             old=db.execute("SELECT secret FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
-            entered=s.key.get_secret_value()
-            if entered:
-                if any(c.isspace() for c in entered) or len(entered)<12:raise AIError("invalid_key")
-                secret=self.encrypt(provider,entered)
+            if key:
+                if any(c.isspace() for c in key) or len(key)<12:raise AIError("invalid_key")
+                secret=self.encrypt(provider,key)
             elif old:secret=old[0]
             else:raise AIError("key_required")
-            if entered:db.execute("DELETE FROM byok_cache")
+            if s.key:db.execute("DELETE FROM byok_cache")
             db.execute("""INSERT INTO byok_provider_config(provider,secret,models,enabled,free_attested,trial_until,rpm,rpd)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id,provider) DO UPDATE SET secret=excluded.secret,models=excluded.models,
             enabled=excluded.enabled,free_attested=excluded.free_attested,trial_until=excluded.trial_until,rpm=excluded.rpm,rpd=excluded.rpd,
@@ -263,7 +263,6 @@ class Orchestrator:
                     raise AIError("billing_blocked")
                 choice=data["choices"][0]
                 if choice.get("finish_reason")!="stop":raise AIError("incomplete_output",True)
-                if secret in choice['message']['content']:raise AIError('credential_echo_blocked')
                 board=parse_board(choice["message"]["content"])
                 if cancelled():raise Cancelled()
                 if cache:self.store.cache(key,board)
