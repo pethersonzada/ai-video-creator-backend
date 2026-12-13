@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Validate maintenance script syntax (no host operations)
+        run: bash -n deploy/candidate-preflight.sh deploy/activate-candidate.sh && bash -n deploy/activate-candidate.sh
       - name: Real database and HTTP contracts (mock provider transport)
         run: |
           set -o pipefail
