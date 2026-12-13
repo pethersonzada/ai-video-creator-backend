@@ -45,7 +45,7 @@ class ProductionTest(unittest.TestCase):
         from cinema_direction import DirectionBoard
         o=Outline.model_validate(outline())
         req=Request(operation="scene",category="suspense",theme="Farol",duration=45,outline=o,episode=0,scene=0,board=DirectionBoard.model_validate(sample()))
-        valid=sample();valid["scenes"][0]["shots"][0]["camera"]["side"]=.4
+        valid=sample();shot=valid["scenes"][0]["shots"][0];shot["camera"]={**shot["camera"],"side":.4}
         assert_scene(DirectionBoard.model_validate(valid),req)
         valid["scenes"][1]["shots"][0]["camera"]["side"]=.2
         with self.assertRaises(ValueError):assert_scene(DirectionBoard.model_validate(valid),req)
