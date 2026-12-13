@@ -6,6 +6,7 @@ import secrets
 import base64
 import uuid
 from jobs import Queue
+from production import Request as ProductionRequest, Manifest, preserve_approved
 from accounts import Accounts, Login, Register
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
@@ -294,3 +295,54 @@ def ai_rating(job_id:uuid.UUID,rating:Rating,user=Depends(account)):
 @app.get("/api/ai/usage")
 def ai_usage(user=Depends(account)):
     return store_for(user['id']).history()
+
+
+class SeriesWrite(BaseModel):
+    manifest:Manifest
+    revision:int=Field(default=0,ge=0)
+@app.post("/api/production/jobs",status_code=202)
+def production_job(req:ProductionRequest,user=Depends(account)):
+    if queue is None:raise HTTPException(503,"Fila indisponível.")
+    # Titles are read through the tenant policy; no other account history.
+    if req.operation=="idea":
+        with tenant_connect(user["id"]) as db:
+            titles=[r[0] for r in db.execute("SELECT title FROM projects ORDER BY id DESC LIMIT 20").fetchall()]
+            titles += [r[0] for r in db.execute("SELECT manifest->'outline'->>'title' FROM production_series ORDER BY updated_at DESC LIMIT 20").fetchall()]
+        req.history=list(dict.fromkeys(titles+req.history))[:20]
+    try:return queue.create(user["id"],"multi",None,{"production":req.model_dump(exclude_none=True)})
+    except AIError as e:raise HTTPException(429,e.code) from None
+
+@app.get("/api/production/series")
+def list_series(user=Depends(account)):
+    with tenant_connect(user["id"]) as db:
+        rows=db.execute("SELECT id,revision,manifest->'outline'->>'title',updated_at FROM production_series ORDER BY updated_at DESC LIMIT 50").fetchall()
+    return [dict(zip(("id","revision","title","updatedAt"),r)) for r in rows]
+
+@app.get("/api/production/series/{ident}")
+def read_series(ident:uuid.UUID,user=Depends(account)):
+    with tenant_connect(user["id"]) as db:
+        row=db.execute("SELECT id,revision,manifest FROM production_series WHERE id=%s",(ident,)).fetchone()
+    if row is None:raise HTTPException(404,"Série não encontrada.")
+    return dict(zip(("id","revision","manifest"),row))
+
+@app.post("/api/production/series",status_code=201)
+def create_series(req:SeriesWrite,user=Depends(account)):
+    if req.revision!=0:raise HTTPException(409,"Revisão inválida.")
+    ident=uuid.uuid4()
+    with tenant_connect(user["id"]) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))",(str(user["id"]),))
+        if db.execute("SELECT count(*) FROM production_series").fetchone()[0]>=100:raise HTTPException(429,"Limite de séries.")
+        db.execute("INSERT INTO production_series(id,manifest) VALUES(%s,%s)",(ident,Jsonb(req.manifest.model_dump(exclude_none=True))))
+    return {"id":ident,"revision":1,"manifest":req.manifest.model_dump(exclude_none=True)}
+
+@app.post("/api/production/series/{ident}")
+def update_series(ident:uuid.UUID,req:SeriesWrite,user=Depends(account)):
+    with tenant_connect(user["id"]) as db:
+        row=db.execute("SELECT revision,manifest FROM production_series WHERE id=%s FOR UPDATE",(ident,)).fetchone()
+        if row is None:raise HTTPException(404,"Série não encontrada.")
+        if row[0]!=req.revision:raise HTTPException(409,"Série alterada em outra sessão. Reabra antes de salvar.")
+        try:preserve_approved(Manifest.model_validate(row[1]),req.manifest)
+        except ValueError:raise HTTPException(409,"Episódios aprovados e identidades canônicas estão bloqueados.") from None
+        revision=row[0]+1
+        db.execute("UPDATE production_series SET revision=%s,manifest=%s,updated_at=now() WHERE id=%s",(revision,Jsonb(req.manifest.model_dump(exclude_none=True)),ident))
+    return {"id":ident,"revision":revision,"manifest":req.manifest.model_dump(exclude_none=True)}

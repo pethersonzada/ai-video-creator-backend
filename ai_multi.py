@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, SecretStr
 from psycopg.types.json import Jsonb
 from providers import Cancelled
 from cinema_direction import DirectionBoard
+from production import IDEA, SERIES, Idea, Outline, Request as ProductionRequest, prompts, assert_outline, assert_episode
 
 MODELS={
  "groq":("openai/gpt-oss-20b","openai/gpt-oss-120b"),
@@ -67,6 +68,8 @@ def parse_board(raw,contract=VERSION):
         return result
     try:
         data=json.loads(raw,object_pairs_hook=pairs,parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        if contract==IDEA:return Idea.model_validate(data).model_dump()
+        if contract==SERIES:return Outline.model_validate(data).model_dump()
         if contract==CINEMA:
             return DirectionBoard.model_validate(data).model_dump(exclude_none=True)
         b=Board.model_validate(data)
@@ -87,7 +90,7 @@ def free_catalog(row,model,contract=VERSION):
         if not all(k in prices for k in ("prompt","completion")) or any(Decimal(str(x))!=0 for x in prices.values()):raise ValueError()
     except Exception:raise AIError("price_not_zero") from None
     parameters=row.get("supported_parameters",[])
-    accepts_json="structured_outputs" in parameters or (contract==CINEMA and "response_format" in parameters)
+    accepts_json="structured_outputs" in parameters or (contract in (CINEMA,IDEA,SERIES) and "response_format" in parameters)
     if not accepts_json:raise AIError("structured_output_unavailable")
 
 def payload(provider,model,messages,contract=VERSION):
@@ -95,7 +98,7 @@ def payload(provider,model,messages,contract=VERSION):
     # Strict response schema is supported by the reviewed GPT-OSS candidates; reject unsupported endpoints.
     data={"model":model,"messages":messages,"temperature":0.4,"max_completion_tokens":4096,
           "response_format":{"type":"json_schema","json_schema":{"name":"storyboard","strict":True,"schema":Board.model_json_schema()}}}
-    if contract==CINEMA:
+    if contract in (CINEMA,IDEA,SERIES):
         data["response_format"]={"type":"json_object"}
         data["max_completion_tokens"]=8192
     if provider=="openrouter":
@@ -308,7 +311,23 @@ class Orchestrator:
         if code==402:raise AIError("billing_blocked")
         if code>=500:raise AIError("upstream",True)
         if code!=200:raise AIError("request_rejected")
+    def generate_production(self, request, cancelled):
+        req=ProductionRequest.model_validate(request["production"])
+        contract={"idea":IDEA,"outline":SERIES,"episode":CINEMA}[req.operation]
+        # No cached surprises; each explicit request consumes at most three reviewed calls.
+        for p,m in self.store.candidates()[:3]:
+            try:
+                data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
+                if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
+                if req.operation=="episode":assert_episode(DirectionBoard.model_validate(data),req.outline,req.episode,req.duration)
+                return {"production":data,"operation":req.operation,"provider":p,"model":m,"budget_usd":0,
+                        "factual_status":"unverified" if req.category in ("science","curiosities","history","technology","education") else "fiction"}
+            except (AIError,ValueError):
+                if cancelled():raise Cancelled()
+        raise AIError("production_generation_failed")
+
     def generate(self,request,cancelled):
+        if "production" in request:return self.generate_production(request,cancelled)
         mode=request["mode"];theme=request["theme"];duration=request["duration"]
         contract=request.get("contract",VERSION)
         candidates=self.store.candidates()

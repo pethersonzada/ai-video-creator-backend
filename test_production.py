@@ -1,0 +1,41 @@
+import json, unittest
+import httpx
+from production import Request, Outline, Manifest, assert_outline, assert_episode, preserve_approved
+from ai_multi import Orchestrator, AIError
+from test_cinema_direction import sample, Store, GROQ, OPENROUTER
+
+def outline():
+    board=sample()
+    return dict(title="Sinal no farol",arc="Uma investigação",cast=board["cast"],narratorVoice="pm_santa",world="city",genre="suspense",
+        recurring_places=["Farol"],recurring_objects=["Rádio"],personalities=["Curiosa"],chronology="Uma noite",art_direction="Cartoon",
+        episodes=[dict(title="Sinal",script="Alguém desligou a luz.",arc="Chegada",ending="Silêncio",continuity="Joana no painel")])
+class ProductionTest(unittest.TestCase):
+    def test_literal_source_and_canonical_cast(self):
+        o=Outline.model_validate(outline())
+        req=Request(operation="outline",category="suspense",theme="Farol",parts=1,script="Alguém desligou a luz.",duration=45)
+        assert_outline(o,req)
+        with self.assertRaises(ValueError):assert_outline(o,req.model_copy(update={"script":"Outro texto"}))
+        from cinema_direction import DirectionBoard
+        assert_episode(DirectionBoard.model_validate(sample()),o,0,45)
+        altered=sample();altered["cast"][0]["suit"]="#ffffff"
+        with self.assertRaises(ValueError):assert_episode(DirectionBoard.model_validate(altered),o,0,45)
+    def test_approved_immutable_and_factual_gate(self):
+        raw=dict(version=1,category="suspense",duration=45,seed=5,outline=outline(),episodes=[dict(id="episode-1",plan=outline()["episodes"][0],board=sample(),approved=True)])
+        old=Manifest.model_validate(raw)
+        with self.assertRaises(ValueError):preserve_approved(old,old.model_copy(update={"seed":6}))
+        with self.assertRaises(ValueError):Manifest.model_validate(dict(raw,category="science"))
+        preserve_approved(old,old)
+    def test_real_transport_boundary_fixture(self):
+        seen=[]
+        idea=dict(title="Farol impossível",theme="Farol",hook="Uma luz",synopsis="Sinal desconhecido",characters=["Joana"],structure=["Chegada","Final"],art_direction="Cartoon",ending="Descoberta",claims=[])
+        def send(req):
+            body=json.loads(req.content);seen.append(body)
+            return httpx.Response(200,json={"model":body["model"],"choices":[{"finish_reason":"stop","message":{"content":json.dumps(idea)}}],"usage":{"cost":0}})
+        service=Orchestrator(Store(),httpx.MockTransport(send))
+        result=service.generate({"production":{"operation":"idea","category":"science","history":["Farol antigo"]}},lambda:False)
+        self.assertEqual(result["factual_status"],"unverified")
+        self.assertEqual(result["production"],idea)
+        self.assertEqual(seen[0]["response_format"]["type"],"json_object")
+        self.assertIn("Farol antigo",seen[0]["messages"][1]["content"])
+        service.generate({"production":{"operation":"idea","category":"science"}},lambda:False)
+        self.assertEqual(len(seen),2)
