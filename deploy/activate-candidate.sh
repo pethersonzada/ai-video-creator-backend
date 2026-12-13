@@ -59,6 +59,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 # Stage code while old service continues. No duplicate server. Binary wheels only, no compilation.
+umask 022
 install -d -o ai-video -g ai-video -m 0755 "$stage"
 tar --no-same-owner --no-same-permissions -xf "$archive" -C "$stage"
 runuser -u ai-video -- python3 -m venv "$stage/.venv"
@@ -66,7 +67,8 @@ runuser -u ai-video -- "$stage/.venv/bin/python" -m pip install --no-cache-dir -
 runuser -u ai-video -- "$stage/.venv/bin/python" -m compileall -q "$stage"
 chown -R root:root "$stage";chmod 0755 "$stage"
 runuser -u ai-video -- "$stage/.venv/bin/python" -c 'import fastapi, psycopg, jwt, cryptography, argon2'
-active_jobs(){runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -d ai_video -c "SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')";}
+umask 077
+active_jobs(){ runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -d ai_video -c "SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')";}
 [[ "$(active_jobs)" == 0 ]] || { echo 'Fila não vazia, janela cancelada.';exit 1; }
 stopped=1
 systemctl stop ai-video-creator
@@ -86,8 +88,10 @@ for file in database.dump old.env Caddyfile previous-path.txt;do cmp -s "$tmp/$f
 # Small isolated restore within existing PostgreSQL, with app stopped; no second daemon.
 runuser -u postgres -- createdb -T template0 "$scratch";created=1
 runuser -u postgres -- pg_restore --exit-on-error --single-transaction --dbname="$scratch" < "$tmp/verify/database.dump"
-counts(){runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -d "$1" -c "SELECT count(*) FROM accounts; SELECT count(*) FROM projects; SELECT count(*) FROM byok_provider_config; SELECT count(*) FROM video_jobs;";}
-diff <(counts ai_video) <(counts "$scratch")
+counts(){ runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -d "$1" -c "SELECT count(*) FROM accounts; SELECT count(*) FROM projects; SELECT count(*) FROM byok_provider_config; SELECT count(*) FROM video_jobs;";}
+counts ai_video > "$tmp/original-counts"
+counts "$scratch" > "$tmp/restored-counts"
+diff "$tmp/original-counts" "$tmp/restored-counts"
 runuser -u postgres -- dropdb "$scratch";created=0
 echo "Backup criptografado restaurado e contagens conferidas: $backupdir"
 for migration in 005_production.sql 006_google_oidc.sql 007_account_identity.sql;do
