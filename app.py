@@ -6,6 +6,7 @@ import base64
 import uuid
 from jobs import Queue
 from accounts import Accounts, Login, Register
+from google_oidc import Google, Start, Link, Finish, Enrollment, Password, available
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
 from contextlib import asynccontextmanager, contextmanager
@@ -292,3 +293,24 @@ def ai_rating(job_id:uuid.UUID,rating:Rating,user=Depends(account)):
 @app.get("/api/ai/usage")
 def ai_usage(user=Depends(account)):
     return store_for(user['id']).history()
+
+@app.get("/api/auth/google/status")
+def google_status():return {"enabled":available()}
+
+@app.post("/api/auth/google/start")
+def google_start(req:Start):return Google(connect).start(req)
+
+@app.post("/api/auth/google/link")
+def google_link(req:Link,user=Depends(account)):return Google(connect).start(req,user)
+
+@app.post("/api/auth/google/finish")
+def google_finish(req:Finish):return Google(connect).finish(req)
+
+@app.post("/api/auth/google/enroll",status_code=201)
+def google_enroll(req:Enrollment):return Google(connect).enroll(req)
+
+@app.get("/api/auth/google/profile")
+def google_profile(user=Depends(account)):return Google(connect).profile(user)
+
+@app.post("/api/auth/google/unlink")
+def google_unlink(req:Password,user=Depends(account)):return Google(connect).unlink(user,req)
