@@ -8,6 +8,7 @@ import uuid
 from jobs import Queue
 from production import Request as ProductionRequest, Manifest, preserve_approved, Idea, Category
 from accounts import Accounts, Login, Register
+from google_oidc import Google, Start, Link, Finish, Enrollment, Password, available
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
 from contextlib import asynccontextmanager, contextmanager
@@ -372,3 +373,24 @@ def list_ideas(user=Depends(account)):
     with production_tenant(user["id"]) as db:
         rows=db.execute("SELECT id,category,idea,created_at FROM production_ideas ORDER BY created_at DESC LIMIT 50").fetchall()
     return [dict(zip(("id","category","idea","createdAt"),r)) for r in rows]
+
+@app.get("/api/auth/google/status")
+def google_status():return {"enabled":available()}
+
+@app.post("/api/auth/google/start")
+def google_start(req:Start):return Google(connect).start(req)
+
+@app.post("/api/auth/google/link")
+def google_link(req:Link,user=Depends(account)):return Google(connect).start(req,user)
+
+@app.post("/api/auth/google/finish")
+def google_finish(req:Finish):return Google(connect).finish(req)
+
+@app.post("/api/auth/google/enroll",status_code=201)
+def google_enroll(req:Enrollment):return Google(connect).enroll(req)
+
+@app.get("/api/auth/google/profile")
+def google_profile(user=Depends(account)):return Google(connect).profile(user)
+
+@app.post("/api/auth/google/unlink")
+def google_unlink(req:Password,user=Depends(account)):return Google(connect).unlink(user,req)
