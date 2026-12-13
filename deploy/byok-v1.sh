@@ -1026,161 +1026,7 @@ chmod 0644 "$release/003_ai_providers.sql"
 cat > "$release/004_byok.sql" <<'BYOK_SOURCE_8'
 BEGIN;
 CREATE TABLE IF NOT EXISTS accounts (
- id uuid PRIMARY KEY, username text UNIQUE NOT NULL CHECK(username ~ '^[a-z0-9_.-]{3,40}
-install -d -o ai-video -g ai-video -m 0755 "$release/.venv"
-runuser -u ai-video -- python3 -m venv "$release/.venv"
-runuser -u ai-video -- "$release/.venv/bin/python" -m pip --disable-pip-version-check install --no-cache-dir --only-binary=:all: -q -r "$release/requirements.txt"
-runuser -u ai-video -- "$release/.venv/bin/python" -m pip check
-chown -hR root:root "$release"
-chmod -R go-w "$release"
-"$release/.venv/bin/python" -m py_compile "$release/"*.py
-echo '=== BACKUP ==='
-install -d -m 0700 "$base/backups"
-backup=$(mktemp -d "$base/backups/byok-v1.XXXXXX")
-chmod 0700 "$backup"
-cp -p "$envfile" "$backup/env.previous"
-stopped=0; migrated=0; success=0
-checkdb=ai_video_byok_check_$$
-unit=ai-video-byok-check-$$
-cleanup() {
-  rc=$?
-  trap - EXIT
-  set +e
-  systemctl stop "$unit" >/dev/null 2>&1
-  runuser -u postgres -- dropdb --if-exists --force "$checkdb" >/dev/null 2>&1
-  rm -f "$backup/env.check" "$backup/env.next"
-  if (( success == 0 && stopped == 1 )); then
-    echo '=== AUTOMATIC ROLLBACK ==='
-    systemctl stop "$svc"
-    safe=1
-    if (( migrated == 1 )); then
-      exists=$(scalar ai_video "SELECT to_regclass('public.accounts') IS NOT NULL")
-      if [[ "$exists" == t ]]; then
-        number=$(scalar ai_video 'SELECT count(*) FROM accounts')
-        [[ "$number" == 0 ]] || safe=0
-      elif [[ "$exists" != f ]]; then safe=0; fi
-      if (( safe == 1 )); then
-        db ai_video -c 'ALTER TABLE projects DISABLE ROW LEVEL SECURITY; REVOKE UPDATE,DELETE ON projects FROM "ai-video";' || safe=0
-      fi
-    fi
-    if (( safe == 1 )); then
-      if [[ -d "$backup/current.previous" ]]; then
-        if [[ -L "$base/current" ]]; then rm -f "$base/current"; fi
-        if [[ ! -e "$base/current" ]]; then mv "$backup/current.previous" "$base/current"; else safe=0; fi
-      fi
-      if (( safe == 1 )); then
-        install -o root -g root -m 0600 "$backup/env.previous" "$envfile"
-        systemctl start "$svc"
-        echo 'Previous service restored; migration tables retained, no database rows destroyed.'
-      fi
-    fi
-    if (( safe == 0 )); then
-      echo 'FAIL CLOSED: account data exists or rollback verification failed. API stopped; use reviewed recovery.'
-    fi
-  fi
-  exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-stopped=1
-systemctl stop "$svc"
-runuser -u postgres -- pg_dump -Fc --no-password ai_video > "$backup/pre-byok.dump"
-pg_restore -l "$backup/pre-byok.dump" >/dev/null
-sha256sum "$backup/pre-byok.dump" > "$backup/pre-byok.dump.sha256"
-legacy=$(scalar ai_video 'SELECT count(*) FROM projects')
-echo "Backup created and catalog verified. Legacy project count: $legacy"
-echo '=== GENERATE MASTER KEY ON VM ==='
-python3 - "$envfile" "$boot" "$backup" "$checkdb" <<'KEYSET'
-import base64,os,secrets,sys
-from pathlib import Path
-old,boot,directory,checkdb=sys.argv[1:]
-d=Path(directory)
-lines=Path(old).read_text().splitlines()
-assert sum(x.startswith("DATABASE_URL=") for x in lines)==1
-assert sum(x.startswith("OWNER_TOKEN=") for x in lines)==1
-assert not any(x.startswith(("BYOK_MASTER_KEY=","BYOK_BOOTSTRAP_TOKEN=")) for x in lines)
-key=base64.b64encode(os.urandom(32)).decode()
-bootstrap=Path(boot).read_text().strip()
-assert len(bootstrap)>=32 and bootstrap.isascii() and bootstrap.isalnum()
-def write(name,value):
-    fd=os.open(d/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,"w") as f:f.write(value)
-write("byok-master-key.recovery",key+"\n")
-write("env.next","\n".join(lines+["BYOK_MASTER_KEY="+key,"BYOK_BOOTSTRAP_TOKEN="+bootstrap])+"\n")
-clone=[x for x in lines if not x.startswith(("DATABASE_URL=","OWNER_TOKEN="))]
-clone+=["DATABASE_URL=postgresql:///"+checkdb+"?user=ai-video&host=/var/run/postgresql&sslmode=disable",
-        "OWNER_TOKEN="+secrets.token_hex(32),"BYOK_MASTER_KEY="+base64.b64encode(os.urandom(32)).decode(),
-        "BYOK_BOOTSTRAP_TOKEN="+secrets.token_hex(32)]
-write("env.check","\n".join(clone)+"\n")
-KEYSET
-apply() {
-  local database=$1
-  for migration in 002_video_jobs.sql 003_ai_providers.sql 004_byok.sql; do
-    db "$database" < "$release/$migration"
-  done
-  db "$database" <<'GRANTS'
-GRANT SELECT, INSERT, UPDATE ON projects TO "ai-video";
-GRANT SELECT, INSERT, UPDATE ON video_jobs TO "ai-video";
-GRANT SELECT, INSERT, UPDATE, DELETE ON accounts,account_sessions,account_invites,auth_attempts,byok_provider_config,byok_calls,byok_cache,byok_ratings TO "ai-video";
-GRANT USAGE ON SEQUENCE projects_id_seq,byok_calls_id_seq TO "ai-video";
-REVOKE ALL ON ai_provider_config,ai_calls,ai_cache,ai_ratings FROM "ai-video";
-REVOKE ALL ON SEQUENCE ai_calls_id_seq FROM "ai-video";
-GRANTS
-  [[ $(scalar "$database" "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='public' AND c.relname IN ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings') AND c.relrowsecurity AND c.relforcerowsecurity AND c.relowner<>(SELECT oid FROM pg_roles WHERE rolname='ai-video')") == 6 ]]
-}
-echo '=== RESTORE BACKUP TO TEMPORARY DATABASE ==='
-runuser -u postgres -- createdb -T template0 "$checkdb"
-db postgres -c "REVOKE ALL ON DATABASE $checkdb FROM PUBLIC; GRANT CONNECT ON DATABASE $checkdb TO \"ai-video\";"
-runuser -u postgres -- pg_restore --exit-on-error --single-transaction -d "$checkdb" < "$backup/pre-byok.dump"
-[[ $(scalar "$checkdb" 'SELECT count(*) FROM projects') == "$legacy" ]]
-apply "$checkdb"
-systemd-run --quiet --unit="$unit" \
-  --property=User=ai-video --property=Group=ai-video --property=WorkingDirectory="$release" \
-  --property=EnvironmentFile="$backup/env.check" --property=MemoryMax=256M \
-  --property=ProtectSystem=strict --property=ProtectHome=yes --property=NoNewPrivileges=yes \
-  --property=PrivateTmp=yes --property=UMask=0077 --property=RuntimeMaxSec=180 \
-  "$release/.venv/bin/uvicorn" app:app --host 127.0.0.1 --port 8092 --workers 1 --limit-concurrency 16 --no-access-log
-for i in $(seq 1 35); do
-  if curl -fsS --max-time 2 http://127.0.0.1:8092/ready >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-curl -fsS --max-time 5 http://127.0.0.1:8092/ready; echo
-python3 "$release/deploy/byok-smoke.py" "$backup/env.check" "$legacy"
-[[ $(scalar "$checkdb" 'SELECT count(*) FROM projects WHERE account_id IS NULL') == 0 ]]
-systemctl stop "$unit"
-runuser -u postgres -- dropdb --force "$checkdb"
-rm -f "$backup/env.check"
-echo '=== APPLY PRODUCTION MIGRATION ==='
-migrated=1
-apply ai_video
-[[ $(scalar ai_video 'SELECT count(*) FROM projects') == "$legacy" ]]
-[[ $(scalar ai_video 'SELECT count(*) FROM projects WHERE account_id IS NULL') == "$legacy" ]]
-[[ $(scalar ai_video 'SELECT count(*) FROM accounts') == 0 ]]
-mv "$base/current" "$backup/current.previous"
-ln -s "$release" "$base/current"
-install -o root -g root -m 0600 "$backup/env.next" "$envfile"
-rm -f "$backup/env.next"
-systemctl start "$svc"
-for i in $(seq 1 35); do
-  if curl -fsS --max-time 2 http://127.0.0.1:8091/ready >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-curl -fsS --max-time 5 http://127.0.0.1:8091/health; echo
-curl -fsS --max-time 5 http://127.0.0.1:8091/ready; echo
-[[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8091/api/auth/status) == 401 ]]
-systemctl is-active "$svc"
-echo '=== RESOURCE MEASUREMENT ==='
-free -h
-swapon --show
-for service in "$svc" postgresql@14-main caddy; do
-  systemctl show "$service" -p ActiveState -p MemoryCurrent -p CPUUsageNSec
-done
-vmstat 1 3
-printf '%s\n' "$backup" > "$marker"
-success=1
-echo "BYOK_DEPLOY_OK; $legacy legacy projects preserved. Master key backup stored root-only on VM. No external inference performed."
-),
+ id uuid PRIMARY KEY, username text UNIQUE NOT NULL CHECK(username ~ '^[a-z0-9_.-]{3,40}$'),
  password_hash text NOT NULL, admin boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS account_sessions (
@@ -1195,9 +1041,9 @@ CREATE TABLE IF NOT EXISTS auth_attempts (
  username text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS auth_attempts_time ON auth_attempts(created_at);
-CREATE OR REPLACE FUNCTION app_account() RETURNS uuid LANGUAGE sql STABLE AS $
+CREATE OR REPLACE FUNCTION app_account() RETURNS uuid LANGUAGE sql STABLE AS $$
  SELECT nullif(current_setting('app.account_id',true),'')::uuid
-$;
+$$;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS account_id uuid REFERENCES accounts(id);
 ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS account_id uuid REFERENCES accounts(id);
 CREATE INDEX IF NOT EXISTS projects_account ON projects(account_id,id DESC);
@@ -1243,7 +1089,7 @@ CREATE TABLE IF NOT EXISTS byok_ratings (
  creativity integer NOT NULL CHECK(creativity BETWEEN 1 AND 5),
  PRIMARY KEY(account_id,job_id,provider,model)
 );
-DO $
+DO $$
 DECLARE t text;
 BEGIN
  FOREACH t IN ARRAY ARRAY['byok_provider_config','byok_calls','byok_cache','byok_ratings'] LOOP
@@ -1252,7 +1098,7 @@ BEGIN
    EXECUTE format('DROP POLICY IF EXISTS tenant ON %I',t);
    EXECUTE format('CREATE POLICY tenant ON %I USING (account_id=app_account()) WITH CHECK (account_id=app_account())',t);
  END LOOP;
-END $;
+END $$;
 COMMIT;
 BYOK_SOURCE_8
 chmod 0644 "$release/004_byok.sql"
