@@ -57,6 +57,7 @@ class Request(Strict):
     category:Category
     theme:str=Field(default="",max_length=90)
     script:str=Field(default="",max_length=12000)
+    brief:str=Field(default="",max_length=8000)
     parts:int=Field(default=1,ge=1,le=4)
     duration:int=Field(default=60,ge=15,le=90)
     narrator:Voice="pm_santa"
@@ -138,6 +139,7 @@ class Manifest(Strict):
 def preserve_approved(old,new):
     approved=[e for e in old.episodes if e.approved]
     if approved:
+        if [e.id for e in old.episodes]!=[e.id for e in new.episodes]:raise ValueError("approved_order_locked")
         if (old.outline.cast!=new.outline.cast or old.outline.narratorVoice!=new.outline.narratorVoice or old.outline.world!=new.outline.world
             or old.outline.genre!=new.outline.genre or old.duration!=new.duration or old.seed!=new.seed or old.category!=new.category):
             raise ValueError("approved_identity_locked")
