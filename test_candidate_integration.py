@@ -67,7 +67,7 @@ class Candidate(unittest.TestCase):
       self.assertEqual(c.get("/api/auth/status",headers=h).json()["accountId"],str(uid))
       self.assertEqual(c.get(f"/api/projects/{pid}",headers=h).json()["storyboard"],BOARD)
       self.assertEqual(c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":"invalid"}).status_code,403)
-      invite=c.post("/api/auth/invite",headers=h).json()["invite"]
+      r=c.post("/api/auth/invite",headers=h,json={});self.assertEqual(r.status_code,200,r.text);invite=r.json()["invite"]
       r=c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":invite});self.assertEqual(r.status_code,201,r.text)
       other=headers(r.json()["token"])
       self.assertEqual(c.get(f"/api/projects/{pid}",headers=other).status_code,404)
