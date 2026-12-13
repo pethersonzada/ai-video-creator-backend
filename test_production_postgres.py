@@ -11,7 +11,7 @@ class RLS(unittest.TestCase):
         url=os.environ["PRODUCTION_TEST_ADMIN"]
         alice,bob,ident=uuid.uuid4(),uuid.uuid4(),uuid.uuid4()
         with psycopg.connect(url,autocommit=True) as db:
-            for path in ("001_projects.sql","002_video_jobs.sql","003_ai_providers.sql","004_byok.sql","005_production.sql","006_google_oidc.sql"):
+            for path in ("001_projects.sql","002_video_jobs.sql","003_ai_providers.sql","004_byok.sql","005_production.sql","006_google_oidc.sql","007_account_identity.sql"):
                 db.execute(Path(path).read_text())
             db.execute("CREATE ROLE production_runtime LOGIN PASSWORD 'test-runtime' NOSUPERUSER NOBYPASSRLS")
             db.execute("GRANT SELECT,INSERT,UPDATE ON production_series,production_ideas TO production_runtime")

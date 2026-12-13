@@ -33,7 +33,7 @@ class Candidate(unittest.TestCase):
       db.execute("INSERT INTO accounts(id,username,password_hash,admin) VALUES(%s,'owner',%s,true)",(uid,HASH.hash(PASS)))
       pid=db.execute("INSERT INTO projects(account_id,title,storyboard) VALUES(%s,'Existing project',%s) RETURNING id",(uid,Jsonb(BOARD))).fetchone()[0]
       for _ in range(2):
-        for path in ("005_production.sql","006_google_oidc.sql"):db.execute(Path(path).read_text())
+        for path in ("005_production.sql","006_google_oidc.sql","007_account_identity.sql"):db.execute(Path(path).read_text())
       db.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON external_identities,oauth_transactions,oauth_enrollments,production_series,production_ideas TO candidate_runtime")
     seen=[]
     def transport(req):
@@ -69,8 +69,11 @@ class Candidate(unittest.TestCase):
       self.assertEqual(c.get(f"/api/projects/{pid}",headers=h).json()["storyboard"],BOARD)
       self.assertEqual(c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":"invalid"}).status_code,403)
       r=c.post("/api/auth/invite",headers=h,json={});self.assertEqual(r.status_code,200,r.text);invite=r.json()["invite"]
-      r=c.post("/api/auth/register",json={"username":"other","password":PASS,"invite":invite});self.assertEqual(r.status_code,201,r.text)
+      r=c.post("/api/auth/register",json={"username":"other@example.test","display_name":"Outra Pessoa","password":PASS,"invite":invite});self.assertEqual(r.status_code,201,r.text)
       other=headers(r.json()["token"])
+      self.assertEqual(c.get("/api/auth/status",headers=other).json()["email"],"other@example.test")
+      self.assertEqual(c.post("/api/auth/login",json={"username":"OTHER@example.test","password":PASS}).status_code,200)
+      self.assertEqual(c.post("/api/auth/register",json={"username":"duplicate@example.test","display_name":"Teste","password":PASS,"invite":invite}).status_code,403)
       self.assertEqual(c.get(f"/api/projects/{pid}",headers=other).status_code,404)
       for provider,model in (("groq",GROQ),("openrouter",OPENROUTER)):
         r=c.post("/api/ai/providers/"+provider,headers=h,json={"key":"fixture-key-not-real","models":[model],"enabled":True,"free_attested":True,"rpm":20,"rpd":50})

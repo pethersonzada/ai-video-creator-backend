@@ -6,7 +6,7 @@ import jwt
 from fastapi import HTTPException
 from pydantic import BaseModel,ConfigDict,Field,SecretStr
 from argon2.exceptions import VerificationError
-from accounts import Accounts,HASH,LOCK,DUMMY,digest,username_of
+from accounts import Accounts,HASH,LOCK,DUMMY,digest,username_of,registration_identity
 
 REDIRECT="https://ai-video-creator-pearl.vercel.app/oauth-google.html"
 AUTH="https://accounts.google.com/o/oauth2/v2/auth"
@@ -23,7 +23,8 @@ class Finish(Start):
     code:SecretStr=Field(min_length=1,max_length=4096)
 class Enrollment(Start):
     ticket:SecretStr=Field(min_length=43,max_length=128)
-    username:str=Field(min_length=3,max_length=40)
+    username:str=Field(min_length=3,max_length=254)
+    display_name:str|None=Field(default=None,min_length=2,max_length=100)
     password:SecretStr=Field(min_length=12,max_length=128)
     invite:SecretStr=Field(min_length=1,max_length=512)
 class Password(Strict):
@@ -128,7 +129,7 @@ class Google:
             return self.session(db,uid)
     def enroll(self,req):
         config()
-        name=username_of(req.username);self.accounts.rate(name)
+        name,email,display=registration_identity(req);self.accounts.rate(email or name)
         if not LOCK.acquire(blocking=False):raise HTTPException(429,"Autenticação ocupada.")
         try:hashed=HASH.hash(req.password.get_secret_value())
         finally:LOCK.release()
@@ -137,14 +138,15 @@ class Google:
             db.execute("SELECT pg_advisory_xact_lock(4210912)")
             row=db.execute("SELECT subject,email,display_name,picture FROM oauth_enrollments WHERE ticket_hash=%s AND browser_hash=%s AND expires_at>now() FOR UPDATE",(digest(req.ticket.get_secret_value()),digest(req.browser.get_secret_value()))).fetchone()
             if not row:raise invalid()
+            if email is not None and email!=row[1].strip().lower():raise HTTPException(422,"Use o e-mail verificado pelo Google.")
             if db.execute("SELECT 1 FROM external_identities WHERE provider='google' AND subject=%s",(row[0],)).fetchone():raise HTTPException(409,"Identidade já cadastrada.")
             count=db.execute("SELECT count(*) FROM accounts").fetchone()[0]
             if count==0:raise HTTPException(403,"Crie primeiro a conta administrativa pelo cadastro tradicional.")
             if count>=100:raise HTTPException(429,"Capacidade de contas atingida.")
-            if db.execute("SELECT 1 FROM accounts WHERE username=%s",(name,)).fetchone():raise HTTPException(409,"Nome indisponível.")
+            if db.execute("SELECT 1 FROM accounts WHERE username=%s OR email=%s",(name,email)).fetchone():raise HTTPException(409,"Nome indisponível.")
             if not db.execute("DELETE FROM account_invites WHERE token_hash=%s AND expires_at>now() RETURNING created_by",(digest(req.invite.get_secret_value()),)).fetchone():raise HTTPException(403,"Convite inválido.")
             uid=uuid.uuid4()
-            db.execute("INSERT INTO accounts(id,username,password_hash,admin) VALUES(%s,%s,%s,false)",(uid,name,hashed))
+            db.execute("INSERT INTO accounts(id,username,password_hash,admin,email,display_name) VALUES(%s,%s,%s,false,%s,%s)",(uid,name,hashed,email,display))
             db.execute("INSERT INTO external_identities(provider,subject,account_id,email,display_name,picture) VALUES('google',%s,%s,%s,%s,%s)",(row[0],uid,*row[1:]))
             db.execute("DELETE FROM oauth_enrollments WHERE ticket_hash=%s",(digest(req.ticket.get_secret_value()),))
             return self.session(db,uid)

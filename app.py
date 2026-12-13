@@ -29,6 +29,7 @@ RELEASE = 'cinema-production-v1'
 TENANT_TABLES = ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings','production_series','production_ideas')
 AUTH_TABLES = ('accounts','account_sessions','account_invites','auth_attempts','external_identities','oauth_transactions','oauth_enrollments')
 def check_schema(db):
+    db.execute('SELECT email,display_name FROM accounts LIMIT 0')
     role=db.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
     if not role or any(role):raise RuntimeError('Unsafe runtime database role')
     for table in TENANT_TABLES:
@@ -116,6 +117,9 @@ app.add_middleware(
 def account(authorization: str = Header(default="")):
     return Accounts(connect).authenticate(authorization)
 
+@app.get("/api/auth/capabilities")
+def auth_capabilities():return {"emailRegistration":True,"passwordRecovery":False}
+
 @app.post("/api/auth/register",status_code=201)
 def register(req:Register):
     return Accounts(connect).register(req)
@@ -177,7 +181,7 @@ def ready():
 
 @app.get("/api/auth/status")
 def status(user=Depends(account)):
-    return {"accountId":str(user["id"]),"username":user['username'],"admin":user['admin'], "chatgpt": "disabled", "storyboardImport": True}
+    return {"accountId":str(user["id"]),"email":user.get("email"),"displayName":user.get("display_name"),"username":user['username'],"admin":user['admin'], "chatgpt": "disabled", "storyboardImport": True}
 
 @app.get("/api/models")
 def models(user=Depends(account)):
