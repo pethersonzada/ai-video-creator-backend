@@ -11,7 +11,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 import base64
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, SecretStr
 from psycopg.types.json import Jsonb
 from providers import Cancelled
 
@@ -38,7 +38,7 @@ class Board(Strict):
     title: str=Field(min_length=3,max_length=90)
     beats: list[Beat]=Field(min_length=6,max_length=14)
 class Settings(Strict):
-    key: str=Field(default="",max_length=512)
+    key: SecretStr=Field(default=SecretStr(""),max_length=512)
     models: list[str]=Field(min_length=1,max_length=2)
     enabled: bool=False
     free_attested: bool=False
@@ -146,12 +146,13 @@ class Store:
         if s.enabled and not s.free_attested:raise AIError("free_account_confirmation_required")
         with self.connect() as db:
             old=db.execute("SELECT secret FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
-            if s.key:
-                if any(c.isspace() for c in s.key) or len(s.key)<12:raise AIError("invalid_key")
-                secret=self.encrypt(provider,s.key)
+            entered=s.key.get_secret_value()
+            if entered:
+                if any(c.isspace() for c in entered) or len(entered)<12:raise AIError("invalid_key")
+                secret=self.encrypt(provider,entered)
             elif old:secret=old[0]
             else:raise AIError("key_required")
-            if s.key:db.execute("DELETE FROM byok_cache")
+            if entered:db.execute("DELETE FROM byok_cache")
             db.execute("""INSERT INTO byok_provider_config(provider,secret,models,enabled,free_attested,trial_until,rpm,rpd)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id,provider) DO UPDATE SET secret=excluded.secret,models=excluded.models,
             enabled=excluded.enabled,free_attested=excluded.free_attested,trial_until=excluded.trial_until,rpm=excluded.rpm,rpd=excluded.rpd,
@@ -262,6 +263,7 @@ class Orchestrator:
                     raise AIError("billing_blocked")
                 choice=data["choices"][0]
                 if choice.get("finish_reason")!="stop":raise AIError("incomplete_output",True)
+                if secret in choice['message']['content']:raise AIError('credential_echo_blocked')
                 board=parse_board(choice["message"]["content"])
                 if cancelled():raise Cancelled()
                 if cache:self.store.cache(key,board)

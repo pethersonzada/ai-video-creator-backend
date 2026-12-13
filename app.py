@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+import base64
 import uuid
 from jobs import Queue
 from accounts import Accounts, Login, Register
@@ -30,6 +31,14 @@ async def lifespan(app):
         kwargs={"connect_timeout": 4, "options": "-c statement_timeout=4000"})
     pool.open()
     try:
+        key=base64.b64decode(os.environ['BYOK_MASTER_KEY'],validate=True)
+        if len(key)!=32:raise RuntimeError('BYOK master key invalid')
+        with connect() as db:
+            role=db.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
+            if not role or any(role):raise RuntimeError('Unsafe runtime database role')
+            for table in ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings'):
+                row=db.execute('SELECT relrowsecurity,relforcerowsecurity,relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user) FROM pg_class WHERE oid=to_regclass(%s)',(table,)).fetchone()
+                if not row or row!=(True,True,False):raise RuntimeError('Unsafe tenant table configuration')
         from providers import ACTIVE
         queue = Queue(worker_connect, ACTIVE, tenant=tenant_connect, multi_factory=lambda uid:Orchestrator(store_for(uid)))
         queue.start()
@@ -73,6 +82,10 @@ class LimitBody:
 
 @app.middleware('http')
 async def no_cache(request,call_next):
+    if request.method=='POST' and request.url.path.startswith('/api/'):
+        origin=request.headers.get('origin')
+        if origin is not None and (origin not in os.getenv('APP_ORIGINS','').split() or request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json'):
+            return JSONResponse({'detail':'Origem ou formato não autorizado.'},status_code=403,headers={'Cache-Control':'no-store'})
     response=await call_next(request)
     if request.url.path.startswith('/api/'):
         response.headers['Cache-Control']='no-store'
@@ -146,9 +159,11 @@ def ready():
         with connect() as db:
             db.execute("SELECT id FROM projects LIMIT 0")
             db.execute("SELECT id FROM video_jobs LIMIT 0")
+            db.execute('SELECT account_id FROM byok_provider_config LIMIT 0')
+            db.execute('SELECT id FROM accounts LIMIT 0')
     except psycopg.Error:
         raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
-    return {"status": "ready"}
+    return {"status": "ready", "release":"byok-v1"}
 
 @app.get("/api/auth/status")
 def status(user=Depends(account)):
