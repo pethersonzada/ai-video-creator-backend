@@ -2,7 +2,7 @@ name: Queue integration tests
 on:
   push:
     branches: [feat/google-oidc]
-    paths-ignore: [deploy/byok-request.txt]
+    paths-ignore: [deploy/byok-request.txt, deploy/google-request.txt]
 permissions:
   contents: read
 jobs:
@@ -44,3 +44,5 @@ jobs:
               db.execute('GRANT SELECT,INSERT,UPDATE,DELETE ON external_identities,oauth_transactions,oauth_enrollments TO byok_runtime')
           PY
           DATABASE_URL=postgresql://byok_runtime:test-runtime@127.0.0.1:5432/ai_video_test?sslmode=disable /tmp/queue-venv/bin/python -m unittest discover -s tests -v
+      - name: Build and independently verify exact OAuth release data
+        run: bash deploy/build-google-bundle.sh

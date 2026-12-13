@@ -162,9 +162,10 @@ def ready():
             db.execute("SELECT id FROM video_jobs LIMIT 0")
             db.execute('SELECT account_id FROM byok_provider_config LIMIT 0')
             db.execute('SELECT id FROM accounts LIMIT 0')
+            db.execute('SELECT subject FROM external_identities LIMIT 0')
     except psycopg.Error:
         raise HTTPException(503, "Banco indisponível ou migração pendente.") from None
-    return {"status": "ready", "release":"byok-v1"}
+    return {"status": "ready", "release":"byok-google-v1"}
 
 @app.get("/api/auth/status")
 def status(user=Depends(account)):

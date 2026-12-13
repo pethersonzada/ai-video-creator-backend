@@ -85,6 +85,7 @@ class Google:
     def start(self,req,user=None):
         cid,_,redirect=config()
         if user:self.confirm(user,req.password)
+        self.accounts.rate('oauth:'+digest(req.browser.get_secret_value()).hex())
         state,nonce,verifier=(secrets.token_urlsafe(32) for _ in range(3))
         with self.connect() as db:
             db.execute("SELECT pg_advisory_xact_lock(4210911)")
