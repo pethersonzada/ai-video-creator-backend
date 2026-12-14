@@ -108,6 +108,13 @@ class Queue:
             rows = db.execute("SELECT "+FIELDS+","+TITLE+" FROM video_jobs WHERE account_id=%s ORDER BY created_at DESC LIMIT 50",(account_id,)).fetchall()
         return [{**snapshot(r[:-1]),"title":r[-1]} for r in rows]
 
+    def by_idempotency_key(self, account_id, key):
+        # Read-only, tenant-scoped lookup independent of the recent jobs limit.
+        with self.tenant(account_id) as db:
+            row = db.execute("SELECT "+FIELDS+" FROM video_jobs WHERE account_id=%s AND idempotency_key=%s",
+                             (account_id,key)).fetchone()
+        return snapshot(row) if row is not None else None
+
     def get(self,account_id,job_id):
         with self.tenant(account_id) as db:
             row = db.execute("SELECT "+FIELDS+",result,request,"+TITLE+" FROM video_jobs WHERE account_id=%s AND id=%s",(account_id,job_id)).fetchone()
