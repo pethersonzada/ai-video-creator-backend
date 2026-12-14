@@ -15,18 +15,20 @@ import tempfile
 import time
 
 from cinema_direction import DirectionBoard
-from render_worker import RenderError, MAX_FRAMES, MAX_BYTES
+from render_worker import RenderError, RenderAudioError, AUDIO_ERROR_CODES, MAX_FRAMES, MAX_BYTES
 
 
 log = logging.getLogger('avc.render')
 
 
 # Strict allowlist: never relay arbitrary child output, filenames or error messages.
-METRIC = re.compile(r"AVC_RENDER (?:voice_start|voice_done|render_start|render_done|verify_done|encoder_done|mux_done) elapsed_ms=[0-9]{1,10}|AVC_RENDER frames_start total=[0-9]{1,4}|AVC_RENDER frames_progress done=[0-9]{1,4} total=[0-9]{1,4} elapsed_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}|AVC_RENDER metrics pose_ms=[0-9]{1,10} submit_ms=[0-9]{1,10} readback_ms=[0-9]{1,10} transfer_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}")
+METRIC = re.compile(r"AVC_RENDER (?:voice_start|voice_done|audio_preflight_done|render_start|render_done|verify_done|encoder_done|mux_done) elapsed_ms=[0-9]{1,10}|AVC_RENDER frames_start total=[0-9]{1,4}|AVC_RENDER frames_progress done=[0-9]{1,4} total=[0-9]{1,4} elapsed_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}|AVC_RENDER metrics pose_ms=[0-9]{1,10} submit_ms=[0-9]{1,10} readback_ms=[0-9]{1,10} transfer_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}")
+
+AUDIO_DIAGNOSTIC = re.compile(r"AVC_AUDIO_(ERROR|RETRY) code=([a-z_]{1,40}) kind=(ValueError|TypeError|IndexError|KeyError|RuntimeError|OSError|TimeoutExpired|CalledProcessError|FloatingPointError|OverflowError|InvalidArgument|Fail|RuntimeException|AssertionError|AudioFailure|Unknown) shot=(-1|[0-9]{1,3}) attempt=([0-3])")
 
 class AtelierRenderer:
     @staticmethod
-    def _metrics(stream, phase=None):
+    def _metrics(stream, phase=None, audio_errors=None):
         while True:
             pos = stream.tell()
             line = stream.readline(4096)
@@ -41,6 +43,11 @@ class AtelierRenderer:
                     line = stream.readline(4096)
                 continue
             text = line.decode("ascii", errors="replace").strip()
+            diagnostic=AUDIO_DIAGNOSTIC.fullmatch(text)
+            if diagnostic and diagnostic[2] in AUDIO_ERROR_CODES and -1<=int(diagnostic[4])<=127:
+                log.warning("%s",text)
+                if audio_errors is not None and diagnostic[1]=="ERROR":audio_errors.append(diagnostic[2])
+                continue
             if METRIC.fullmatch(text):
                 log.warning("%s", text)
                 if phase is not None:
@@ -146,9 +153,10 @@ class AtelierRenderer:
                 metrics_in.close()
                 raise
             try:
+                audio_errors=[]
                 next_report = started + 15
                 while process.poll() is None:
-                    self._metrics(metrics_in, phase)
+                    self._metrics(metrics_in, phase, audio_errors)
                     now = time.monotonic()
                     if now >= next_report:
                         log.warning('atelier phase=process_active elapsed_s=%.1f', now-started)
@@ -157,9 +165,10 @@ class AtelierRenderer:
                     if cancelled() or time.monotonic() >= deadline:
                         raise RenderError("cancelled_or_expired")
                     time.sleep(.25)
-                self._metrics(metrics_in, phase)
+                self._metrics(metrics_in, phase, audio_errors)
                 log.warning('atelier phase=process_exit elapsed_s=%.1f exit_code=%s', time.monotonic()-started, process.returncode)
                 if process.returncode != 0:
+                    if audio_errors:raise RenderAudioError(audio_errors[-1])
                     raise RenderError("atelier_stage_failed")
                 if cancelled():
                     raise RenderError("cancelled_or_expired")

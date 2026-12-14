@@ -32,6 +32,12 @@ PHASES = ("preparing", "voice", "render_preparation", "rendering", "encoding", "
 class RenderError(ValueError):
     pass
 
+AUDIO_ERROR_CODES=frozenset(["voice_setup","voice_phonemes","voice_tokens","voice_inference","voice_alignment","voice_infer","voice_resample","voice_normalize","normalize_input","normalize_filter","normalize_energy","normalize_gain","normalize_output","normalize_peak","master_mix","master_normalize","wave_write","wave_peak","voice_timeline","audio_frame_count","audio_source_format","audio_source_peak","audio_encode","audio_probe","audio_decode","audio_encoded_format","audio_encoded_duration","audio_decoded_length","audio_encoded_metrics","audio_peak","audio_fidelity","audio_report","audio_child","audio_timeout","audio_contract","voice_child","voice_timeout","voice_output","voice_assets","render_child","render_output","audio_mux"])
+class RenderAudioError(RenderError):
+    def __init__(self,code):
+        self.code=code if code in AUDIO_ERROR_CODES else "audio_contract"
+        super().__init__(self.code)
+
 class Renderer(Protocol):
     """Trusted installed adapter; never an executable or path supplied by a storyboard."""
     def render(self, board: dict, profile: str, output: Path, progress, cancelled) -> dict: ...
@@ -262,6 +268,9 @@ class Ledger:
             error = None
         except Exception as exc:
             # Only class name, fixed phase, and timing; never exception text or storyboard.
+            if isinstance(exc,RenderAudioError):
+                error=exc.code
+                log.warning("render phase=%s audio_code=%s elapsed_s=%.1f", phase,error,time.monotonic()-started)
             if isinstance(exc,MediaValidationError):
                 log.warning("render phase=%s validation_code=%s elapsed_s=%.1f", phase, exc.code, time.monotonic()-started)
             log.warning("render phase=%s exception=%s elapsed_s=%.1f", phase, type(exc).__name__, time.monotonic()-started)
@@ -276,7 +285,7 @@ class Ledger:
             elif self.clock()>=row["deadline"]:
                 state,error="failed","time_limit"
             elif error or row["total"]==0 or row["frames"]!=row["total"]:
-                state,error="failed","render_failed"
+                state,error="failed",error or "render_failed"
             else:
                 state="completed"
             if state!="completed":
