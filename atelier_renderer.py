@@ -5,6 +5,7 @@ executables. Never use a URL or command from a storyboard. The Ledger independen
 validates the MP4/SRT before publishing a result.
 """
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -14,6 +15,9 @@ import time
 
 from cinema_direction import DirectionBoard
 from render_worker import RenderError, MAX_FRAMES, MAX_BYTES
+
+
+log = logging.getLogger('avc.render')
 
 
 class AtelierRenderer:
@@ -73,16 +77,24 @@ class AtelierRenderer:
                 "PATH", "HOME", "LANG", "LC_ALL", "PLAYWRIGHT_BROWSERS_PATH"
             ) if k in os.environ}
             env["AVC_ATELIER_PYTHON"] = str(self.python)
+            started = time.monotonic()
+            log.warning('atelier phase=process_start profile=%s', profile)
             process = subprocess.Popen(
                 [str(self.node), str(self.entry), str(path), str(output), str(self.assets), profile],
                 cwd=self.web, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             try:
+                next_report = started + 15
                 while process.poll() is None:
+                    now = time.monotonic()
+                    if now >= next_report:
+                        log.warning('atelier phase=process_active elapsed_s=%.1f', now-started)
+                        next_report = now + 15
                     if cancelled() or time.monotonic() >= deadline:
                         raise RenderError("cancelled_or_expired")
                     time.sleep(.25)
+                log.warning('atelier phase=process_exit elapsed_s=%.1f exit_code=%s', time.monotonic()-started, process.returncode)
                 if process.returncode != 0:
                     raise RenderError("atelier_stage_failed")
                 if cancelled():
@@ -90,6 +102,8 @@ class AtelierRenderer:
                 if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= MAX_BYTES:
                     raise RenderError("output_limit")
                 # Only count fully encoded frames. Ledger verifies the same output independently.
+                probe_start = time.monotonic()
+                log.warning('atelier phase=probe_start')
                 report = subprocess.run(
                     ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
                      "-show_entries", "stream=nb_read_frames", "-of", "json", str(output)],
@@ -98,6 +112,7 @@ class AtelierRenderer:
                 total = int(json.loads(report.stdout)["streams"][0]["nb_read_frames"])
                 if not 0 < total <= MAX_FRAMES:
                     raise RenderError("frame_limit")
+                log.warning('atelier phase=probe_complete elapsed_s=%.1f frames=%d', time.monotonic()-probe_start, total)
                 progress(total, total)
                 return {"frames": total, "engine": "atelier-kokoro"}
             except BaseException:
