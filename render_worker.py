@@ -15,7 +15,7 @@ import uuid
 from typing import Protocol
 
 from cinema_direction import DirectionBoard
-from render_media import verify_media
+from render_media import verify_media, MediaValidationError
 
 log = logging.getLogger("avc.render")
 
@@ -262,6 +262,8 @@ class Ledger:
             error = None
         except Exception as exc:
             # Only class name, fixed phase, and timing; never exception text or storyboard.
+            if isinstance(exc,MediaValidationError):
+                log.warning("render phase=%s validation_code=%s elapsed_s=%.1f", phase, exc.code, time.monotonic()-started)
             log.warning("render phase=%s exception=%s elapsed_s=%.1f", phase, type(exc).__name__, time.monotonic()-started)
         with self.tx() as db:
             row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
