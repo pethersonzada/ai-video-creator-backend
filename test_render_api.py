@@ -40,6 +40,11 @@ class RenderApiTest(unittest.TestCase):
                 ident = first.json()["id"]
                 self.assertEqual(client.post(url,headers=h,json={}).json()["id"],ident)
                 self.assertEqual(client.get(url,headers=h).json()["task"]["id"],ident)
+                queued=client.get(url,headers=h).json()["task"]
+                self.assertIsNone(queued["phase"])
+                self.assertEqual(queued["validatedFrames"],0)
+                self.assertEqual(queued["processedFrames"],0)
+                self.assertIsNone(queued["elapsedSeconds"])
                 base = f"/api/renders/{ident}"
                 self.assertEqual(client.get(base,headers=other).status_code,404)
                 self.assertEqual(client.post(base+"/cancel",headers=other,json={}).status_code,404)
@@ -47,6 +52,9 @@ class RenderApiTest(unittest.TestCase):
                 self.assertEqual(Ledger(root).run_one(Adapter()),"completed")
                 result = client.get(base,headers=h).json()
                 self.assertEqual(result["state"],"completed")
+                self.assertEqual(result["phase"],"validation")
+                self.assertEqual(result["validatedFrames"],result["frames"])
+                self.assertGreater(result["validatedFrames"],0)
                 self.assertEqual(client.get(base+"/media",headers=other).status_code,404)
                 response = client.get(base+"/media",headers=h)
                 self.assertEqual(response.status_code,200)
