@@ -1,0 +1,4 @@
+Public CI homologation
+Candidate: 877fa08ee3c4174f4d93bfe50d985dfa9ff5dccb
+Workflow: backend-architecture-check.yml
+No production deployment.
