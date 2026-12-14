@@ -73,7 +73,7 @@ class WorkerTest(unittest.TestCase):
         class InvalidSubtitle(Adapter):
             def render(self,board,profile,output,progress,cancelled):
                 super().render(board,profile,output,progress,cancelled)
-                output.with_suffix(".srt").write_text("1\\n00:00:00,000 --> 00:00:00,999\\nPrivate fixture.\\n")
+                output.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:00,999\nPrivate fixture.\n")
         ident=self.submit()
         with self.assertLogs("avc.render",level="WARNING") as logs:
             self.assertEqual(self.ledger.run_one(InvalidSubtitle()),"failed")
