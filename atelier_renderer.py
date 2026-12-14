@@ -26,7 +26,7 @@ METRIC = re.compile(r"AVC_RENDER (?:voice_start|voice_done|render_start|render_d
 
 class AtelierRenderer:
     @staticmethod
-    def _metrics(stream):
+    def _metrics(stream, phase=None):
         while True:
             pos = stream.tell()
             line = stream.readline(4096)
@@ -43,6 +43,20 @@ class AtelierRenderer:
             text = line.decode("ascii", errors="replace").strip()
             if METRIC.fullmatch(text):
                 log.warning("%s", text)
+                if phase is not None:
+                    name=text.split()[1]
+                    if name=="voice_start":
+                        phase("voice")
+                    elif name in ("voice_done","render_start"):
+                        phase("render_preparation")
+                    elif name=="frames_start":
+                        phase("rendering",0,int(text.split("total=")[1]))
+                    elif name=="frames_progress":
+                        values=dict(item.split("=") for item in text.split()[2:])
+                        done,total=int(values["done"]),int(values["total"])
+                        phase("encoding" if done==total else "rendering",done,total)
+                    elif name=="render_done":
+                        phase("validation")
 
     @staticmethod
     def _resources(pid):
@@ -92,6 +106,9 @@ class AtelierRenderer:
         process.wait(timeout=5)
 
     def render(self, board, profile, output, progress, cancelled):
+        return self.render_with_phases(board,profile,output,progress,cancelled,None)
+
+    def render_with_phases(self, board, profile, output, progress, cancelled, phase):
         if profile not in ("economy-720", "cinema-720", "cinema-1080"):
             raise RenderError("profile")
         if cancelled():
@@ -131,7 +148,7 @@ class AtelierRenderer:
             try:
                 next_report = started + 15
                 while process.poll() is None:
-                    self._metrics(metrics_in)
+                    self._metrics(metrics_in, phase)
                     now = time.monotonic()
                     if now >= next_report:
                         log.warning('atelier phase=process_active elapsed_s=%.1f', now-started)
@@ -140,7 +157,7 @@ class AtelierRenderer:
                     if cancelled() or time.monotonic() >= deadline:
                         raise RenderError("cancelled_or_expired")
                     time.sleep(.25)
-                self._metrics(metrics_in)
+                self._metrics(metrics_in, phase)
                 log.warning('atelier phase=process_exit elapsed_s=%.1f exit_code=%s', time.monotonic()-started, process.returncode)
                 if process.returncode != 0:
                     raise RenderError("atelier_stage_failed")
@@ -149,6 +166,8 @@ class AtelierRenderer:
                 if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= MAX_BYTES:
                     raise RenderError("output_limit")
                 # Only count fully encoded frames. Ledger verifies the same output independently.
+                if phase is not None:
+                    phase('validation')
                 probe_start = time.monotonic()
                 log.warning('atelier phase=probe_start')
                 report = subprocess.run(
