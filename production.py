@@ -63,7 +63,7 @@ class Request(Strict):
     script:str=Field(default="",max_length=12000)
     brief:str=Field(default="",max_length=8000)
     parts:int=Field(default=1,ge=1,le=MAX_PARTS)
-    target:Literal['auto','groq','openrouter']='auto'
+    target:Literal['auto','groq','openrouter','cerebras']='auto'
     duration:int=Field(default=60,ge=15,le=90)
     narrator:Voice="pm_santa"
     world:Literal["auto","ocean","space","forest","desert","city","lab"]="auto"

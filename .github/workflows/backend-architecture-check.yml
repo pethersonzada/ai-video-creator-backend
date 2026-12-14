@@ -84,6 +84,8 @@ jobs:
           diff <(head -n 6 /tmp/counts) <(tail -n 6 /tmp/counts)
           echo 'PASS: isolated pg_dump/pg_restore and row/manifest checks' > candidate-artifacts/restore.txt
           rm -f /tmp/candidate.dump /tmp/candidate.sha /tmp/counts
+      - name: Package verified backend source
+        run: bash deploy/build-cinema-candidate.sh candidate-artifacts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

@@ -203,6 +203,17 @@ class Candidate(unittest.TestCase):
           (evidence/"result.json").write_text(json.dumps({"frames":status["frames"],"bytes":status["bytes"],"digest":status["digest"],
             "providerTransport":"mock","voice":"kokoro","accountIsolation":"passed","source":"authenticated episode job"},indent=2))
           print("PASS: authenticated outline/episode job -> Kokoro -> Atelier -> verified owner-only MP4")
+      with patch.dict(os.environ,{"AVC_DEVICE_RENDER":"1"}):
+        url="/api/jobs/"+source_jobs[0]+"/device-render"
+        self.assertEqual(c.post(url,headers=other,json={}).status_code,404)
+        self.assertEqual(c.post(url,json={}).status_code,401)
+        grant=c.post(url,headers=h,json={})
+        self.assertEqual(grant.status_code,200,grant.text)
+        ticket=grant.json()["ticket"]
+        redeemed=c.post("/api/device-render/redeem",json={"ticket":ticket})
+        self.assertEqual(redeemed.status_code,200,redeemed.text)
+        self.assertEqual(redeemed.json()["board"],episodes[0]["board"])
+        self.assertEqual(c.post("/api/device-render/redeem",json={"ticket":ticket}).status_code,401)
       manifest={"version":1,"category":"suspense","duration":45,"seed":5,"outline":o,"episodes":episodes}
       r=c.post("/api/production/series",headers=h,json={"manifest":manifest});self.assertEqual(r.status_code,201,r.text)
       saved=r.json();ident=saved["id"]

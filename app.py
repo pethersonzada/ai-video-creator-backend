@@ -339,11 +339,16 @@ class SeriesWrite(BaseModel):
     revision:int=Field(default=0,ge=0)
 from render_api import available as render_available, make_router as render_router
 app.include_router(render_router(account, lambda uid, ident: queue.get(uid, ident) if queue else None))
+from device_render import make_router as device_router, enabled as device_render_enabled
+def live_session(uid, session):
+    with connect() as db:
+        return bool(db.execute("SELECT 1 FROM account_sessions WHERE account_id=%s AND token_hash=%s AND expires_at>now()", (uid,session)).fetchone())
+app.include_router(device_router(account, lambda uid, ident: queue.get(uid, ident) if queue else None, live_session))
 
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available()}}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
