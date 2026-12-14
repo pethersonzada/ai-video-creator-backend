@@ -1,7 +1,7 @@
 name: Persistent task recovery (isolated database)
 on:
   push:
-    branches: [fix/persistent-job-recovery, fix/render-phase-progress]
+    branches: [fix/persistent-job-recovery, fix/render-phase-progress, fix/p0-consolidated]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,9 +34,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-venv ffmpeg
-          git clone --quiet --depth 1 --single-branch --branch fix/atelier-render-observability https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
-          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin b590d7acece0bf7ced3fade55a6dfd7c7e5b3935
-          git -C /tmp/avc-atelier checkout --quiet --detach b590d7acece0bf7ced3fade55a6dfd7c7e5b3935
+          git clone --quiet --depth 1 --single-branch --branch fix/atelier-raster-candidate https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
+          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin 7299134f595cb73befd5fa43b529d23f4c0f6f49
+          git -C /tmp/avc-atelier checkout --quiet --detach 7299134f595cb73befd5fa43b529d23f4c0f6f49
           python3 -m venv /tmp/avc-voice-env
           /tmp/avc-voice-env/bin/pip install --only-binary=:all: 'onnxruntime==1.23.2' 'onnx==1.19.1' 'numpy==2.2.6' 'scipy==1.15.3'
           cd /tmp/avc-atelier/web
