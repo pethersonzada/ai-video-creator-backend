@@ -59,7 +59,14 @@ class Candidate(unittest.TestCase):
         if result["status"] not in ("queued","running"):break
         time.sleep(.05)
       self.assertEqual(result["status"],"succeeded",result);self.assertEqual(result["stage"],body["operation"])
-      if body["operation"] == "episode":source_jobs[body["episode"]] = ident
+      if body["operation"] in ("episode","scene"):
+        context=result["directionContext"]
+        self.assertEqual(context["outline"],body["outline"])
+        self.assertEqual(context["episode"],body["episode"])
+        self.assertNotIn("board",context)
+        self.assertNotIn("fixture-key",json.dumps(context))
+        if body["operation"]=="episode":source_jobs[body["episode"]]=ident
+        else:source_jobs["scene"]=ident
       return result["result"]
     with patch.object(api,"Orchestrator",side_effect=lambda store:Orchestrator(store,httpx.MockTransport(transport))),TestClient(api.app) as c:
       self.assertEqual(c.get("/ready").json(),{"status":"ready","release":"cinema-production-v1"})
@@ -221,6 +228,9 @@ class Candidate(unittest.TestCase):
       self.assertEqual(c.get("/api/production/series/"+ident,headers=other).status_code,404)
       regenerated=job(c,h,{**req,"operation":"scene","outline":o,"episode":1,"board":episodes[1]["board"],"scene":0})["production"]
       self.assertEqual(regenerated["scenes"][1],episodes[1]["board"]["scenes"][1])
+      self.assertEqual(c.get("/api/jobs/"+source_jobs["scene"],headers=other).status_code,404)
+      self.assertTrue(any(str(j["id"])==source_jobs["scene"] and j.get("title") for j in c.get("/api/jobs",headers=h).json()))
+      self.assertNotIn(source_jobs["scene"],c.get("/api/jobs",headers=other).text)
       episodes[1]["board"]=regenerated
       r=c.post("/api/production/series/"+ident,headers=h,json={"manifest":manifest,"revision":1});self.assertEqual(r.status_code,200,r.text)
       self.assertEqual(c.get("/api/production/series/"+ident,headers=h).json()["manifest"]["episodes"][0],saved["manifest"]["episodes"][0])

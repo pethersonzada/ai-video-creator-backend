@@ -52,7 +52,7 @@ def make_router(account, get_job):
         if job is None:
             raise HTTPException(404, "job_not_found")
         result = job.get("result") or {}
-        if job.get("status") != "succeeded" or result.get("operation") != "episode":
+        if job.get("status") != "succeeded" or result.get("operation") not in ("episode","scene"):
             raise HTTPException(409, "direction_not_completed")
         try:
             board = DirectionBoard.model_validate(result["production"])

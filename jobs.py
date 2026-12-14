@@ -13,6 +13,21 @@ FIELDS = "id,provider,model,status,error_code,created_at,updated_at,CASE WHEN re
 def snapshot(row):
     return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt","stage","attempt"),row))
 
+# Return only user-owned production fields needed to reopen direction editing.
+# Never expose stored provider configuration, transport headers or arbitrary request data.
+TITLE = "COALESCE(NULLIF(result->'production'->>'title',''),NULLIF(request->'production'->>'theme',''),NULLIF(result->>'title',''))"
+def direction_context(request):
+    raw = request.get("production") if isinstance(request,dict) else None
+    if not isinstance(raw,dict) or raw.get("operation") not in ("episode","scene"):
+        return None
+    from production import Request
+    try:
+        validated = Request.model_validate(raw)
+    except (ValueError, TypeError):
+        return None
+    allowed = {"category","theme","duration","parts","target","narrator","world","genre","outline","episode"}
+    return validated.model_dump(mode="json",include=allowed,exclude_none=True)
+
 class Queue:
     def __init__(self, connect, providers=None, tenant=None, multi_factory=None):
         self.connect = connect
@@ -90,13 +105,18 @@ class Queue:
 
     def list(self,account_id):
         with self.tenant(account_id) as db:
-            rows = db.execute("SELECT "+FIELDS+" FROM video_jobs ORDER BY created_at DESC LIMIT 50").fetchall()
-        return [snapshot(r) for r in rows]
+            rows = db.execute("SELECT "+FIELDS+","+TITLE+" FROM video_jobs WHERE account_id=%s ORDER BY created_at DESC LIMIT 50",(account_id,)).fetchall()
+        return [{**snapshot(r[:-1]),"title":r[-1]} for r in rows]
 
     def get(self,account_id,job_id):
         with self.tenant(account_id) as db:
-            row = db.execute("SELECT "+FIELDS+",result FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
-        return {**snapshot(row[:-1]),"result":row[-1]} if row else None
+            row = db.execute("SELECT "+FIELDS+",result,request,"+TITLE+" FROM video_jobs WHERE account_id=%s AND id=%s",(account_id,job_id)).fetchone()
+        if row is None:return None
+        detail={**snapshot(row[:-3]),"result":row[-3],"title":row[-1]}
+        if detail["status"]=="succeeded":
+            context=direction_context(row[-2])
+            if context is not None:detail["directionContext"]=context
+        return detail
 
     def cancel(self,account_id,job_id):
         with self.tenant(account_id) as db:

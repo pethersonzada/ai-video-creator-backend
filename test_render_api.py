@@ -17,13 +17,14 @@ class RenderApiTest(unittest.TestCase):
     def test_owner_submission_recovery_and_download(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVC_RENDER_ROOT": root}):
             job = uuid.uuid4()
+            revised = uuid.uuid4()
             def account(authorization: str = Header(default="")):
                 if authorization not in ("alice","bob"):
                     raise HTTPException(401)
                 return {"id": authorization}
             def get_job(uid, ident):
-                if uid == "alice" and ident == job:
-                    return {"status":"succeeded","result":{"operation":"episode","production":sample()}}
+                if uid == "alice" and ident in (job,revised):
+                    return {"status":"succeeded","result":{"operation":"scene" if ident==revised else "episode","production":sample()}}
             app = FastAPI()
             app.include_router(make_router(account,get_job))
             with TestClient(app) as client:
@@ -52,3 +53,6 @@ class RenderApiTest(unittest.TestCase):
                 self.assertEqual(response.headers["content-type"],"video/mp4")
                 self.assertIn(b"ftyp",response.content[:64])
                 self.assertEqual(len(response.content),result["bytes"])
+                scene_url=f"/api/jobs/{revised}/render"
+                self.assertEqual(client.post(scene_url,headers=other,json={}).status_code,404)
+                self.assertEqual(client.post(scene_url,headers=h,json={}).status_code,202)

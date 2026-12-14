@@ -1,6 +1,6 @@
 """Single-use, short-lived handoff to the device's local renderer.
 
-Only a completed episode can be redeemed. No account bearer, provider key or
+Only a validated completed episode or scene revision can be redeemed. No account bearer, provider key or
 database credential is delivered to the browser. A restart invalidates tickets.
 """
 import hashlib
@@ -37,7 +37,7 @@ def make_router(account, get_job, live_session):
         if job is None:
             raise HTTPException(404,"job_not_found")
         result = job.get("result") or {}
-        if job.get("status") != "succeeded" or result.get("operation") != "episode":
+        if job.get("status") != "succeeded" or result.get("operation") not in ("episode","scene"):
             raise HTTPException(409,"direction_not_completed")
         try:
             return DirectionBoard.model_validate(result["production"]).model_dump(exclude_none=True)

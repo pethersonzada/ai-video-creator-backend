@@ -211,10 +211,14 @@ def create(project: Project,user=Depends(account)):
 def projects(before: int | None = None,user=Depends(account)):
     with tenant_connect(user['id']) as db:
         rows = db.execute(
-            "SELECT id, title, created_at FROM projects WHERE id < %s ORDER BY id DESC LIMIT 50",
+            """SELECT p.id,p.title,p.created_at,
+                 (SELECT j.id FROM video_jobs j WHERE j.account_id=p.account_id AND j.status='succeeded'
+                   AND j.result->>'operation' IN ('episode','scene') AND j.result->'production'=p.storyboard
+                  ORDER BY j.updated_at DESC LIMIT 1)
+                 FROM projects p WHERE p.id < %s ORDER BY p.id DESC LIMIT 50""",
             (before if before is not None else 9223372036854775807,),
         ).fetchall()
-    return [{"id": row[0], "title": row[1], "createdAt": row[2]} for row in rows]
+    return [{"id": row[0], "title": row[1], "createdAt": row[2], **({"jobId":str(row[3])} if row[3] is not None else {})} for row in rows]
 
 @app.get("/api/projects/{project_id}")
 def project(project_id: int,user=Depends(account)):
