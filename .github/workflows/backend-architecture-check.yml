@@ -1,12 +1,13 @@
 name: Persistent task recovery (isolated database)
 on:
   push:
-    branches: [fix/persistent-job-recovery]
+    branches: [fix/persistent-job-recovery, fix/render-phase-progress]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   candidate:
+    if: github.event.repository.private == false
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     services:
@@ -33,9 +34,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-venv ffmpeg
-          git clone --quiet --depth 1 --single-branch --branch feat/cinema-art-proof https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
-          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin 2e7eb9ff1d48641cb2ffce74532dac33c13f9f46
-          git -C /tmp/avc-atelier checkout --quiet --detach 2e7eb9ff1d48641cb2ffce74532dac33c13f9f46
+          git clone --quiet --depth 1 --single-branch --branch fix/atelier-render-observability https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
+          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin b590d7acece0bf7ced3fade55a6dfd7c7e5b3935
+          git -C /tmp/avc-atelier checkout --quiet --detach b590d7acece0bf7ced3fade55a6dfd7c7e5b3935
           python3 -m venv /tmp/avc-voice-env
           /tmp/avc-voice-env/bin/pip install --only-binary=:all: 'onnxruntime==1.23.2' 'onnx==1.19.1' 'numpy==2.2.6' 'scipy==1.15.3'
           cd /tmp/avc-atelier/web
@@ -66,7 +67,9 @@ jobs:
           /tmp/avc-jammy-venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
           export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
           mkdir -p candidate-artifacts
-          /tmp/avc-jammy-venv/bin/python -m unittest -v test_stage_diagnostics test_cinema_direction test_production test_candidate_integration test_production_fallback test_trial_preservation test_atelier_renderer test_render_worker test_render_api 2>&1 | tee candidate-artifacts/integration.txt
+          git rev-parse HEAD > candidate-artifacts/backend-revision.txt
+          git -C /tmp/avc-atelier rev-parse HEAD > candidate-artifacts/atelier-revision.txt
+          /tmp/avc-jammy-venv/bin/python -m unittest -v test_stage_diagnostics test_cinema_direction test_production test_candidate_integration test_production_fallback test_trial_preservation test_atelier_renderer test_render_worker test_render_api test_render_phase_progress test_render_observability 2>&1 | tee candidate-artifacts/integration.txt
       - name: Backup and isolated restore verification
         run: |
           set -euo pipefail
