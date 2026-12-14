@@ -26,10 +26,11 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 pool = None
 queue = None
 RELEASE = 'cinema-production-v1'
-TENANT_TABLES = ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings','production_series','production_ideas')
+TENANT_TABLES = ('projects','video_jobs','byok_provider_config','byok_calls','byok_cache','byok_ratings','production_series','production_ideas','job_events')
 AUTH_TABLES = ('accounts','account_sessions','account_invites','auth_attempts','external_identities','oauth_transactions','oauth_enrollments')
 def check_schema(db):
     db.execute('SELECT email,display_name FROM accounts LIMIT 0')
+    db.execute('SELECT idempotency_key,request_fingerprint,attempt,resume_key FROM video_jobs LIMIT 0')
     role=db.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
     if not role or any(role):raise RuntimeError('Unsafe runtime database role')
     for table in TENANT_TABLES:
@@ -111,7 +112,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("APP_ORIGINS", "").split(),
     allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 def account(authorization: str = Header(default="")):
@@ -236,27 +237,36 @@ class JobRequest(BaseModel):
 def providers(user=Depends(account)):
     return catalog()
 
+def queue_error(e):
+    return HTTPException(409 if e.code in ("idempotency_conflict","job_not_resumable","resume_limit") else 429,e.code)
+
 @app.post("/api/jobs",status_code=202)
-def create_job(job: JobRequest,user=Depends(account)):
+def create_job(job: JobRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
+    if queue is None:raise HTTPException(503,"Fila indisponível.")
     if job.provider == "multi":
         if job.mode not in ("economy","quality","auto","benchmark","test") or (job.mode not in ("benchmark","test") and len(job.theme.strip())<3):
             raise HTTPException(422,"Modo ou tema inválido.")
         if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
         req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model,"contract":job.contract}
-        try:return queue.create(user['id'],'multi',None,req)
-        except AIError as e:raise HTTPException(429,e.code) from None
+        try:return queue.create(user['id'],'multi',None,req,idempotency_key)
+        except AIError as e:raise queue_error(e) from None
     if job.provider != "assisted":
         raise HTTPException(503,"Geração remota desabilitada. Importe um storyboard.")
     if job.model is not None or job.storyboard is None:
         raise HTTPException(422,"Validação assistida exige storyboard e não usa modelo.")
     if queue is None:
         raise HTTPException(503,"Fila indisponível.")
-    try:return queue.create(user["id"],"assisted",None,{"storyboard":job.storyboard})
-    except AIError as e:raise HTTPException(429,e.code) from None
+    try:return queue.create(user["id"],"assisted",None,{"storyboard":job.storyboard},idempotency_key)
+    except AIError as e:raise queue_error(e) from None
 
 @app.get("/api/jobs")
 def list_jobs(user=Depends(account)):
     return queue.list(user['id'])
+
+@app.get("/api/jobs/events")
+def job_events(after:int=0,user=Depends(account)):
+    if not 0<=after<=9223372036854775807:raise HTTPException(422,"Cursor inválido.")
+    return queue.events(user["id"],after)
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: uuid.UUID,user=Depends(account)):
@@ -270,6 +280,13 @@ def cancel_job(job_id: uuid.UUID,user=Depends(account)):
     result=queue.cancel(user['id'],job_id)
     if result is None:
         raise HTTPException(404,"Tarefa não encontrada.")
+    return result
+
+@app.post("/api/jobs/{job_id}/resume",status_code=202)
+def resume_job(job_id:uuid.UUID,user=Depends(account),idempotency_key:uuid.UUID=Header()):
+    try:result=queue.resume(user["id"],job_id,idempotency_key)
+    except AIError as e:raise queue_error(e) from None
+    if result is None:raise HTTPException(404,"Tarefa não encontrada.")
     return result
 
 @app.get("/api/ai/providers")
@@ -323,11 +340,12 @@ class SeriesWrite(BaseModel):
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":False,"render":False}}
 
 @app.post("/api/production/jobs",status_code=202)
-def production_job(req:ProductionRequest,user=Depends(account)):
+def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
     if queue is None:raise HTTPException(503,"Fila indisponível.")
+    original={"production":req.model_dump(exclude_none=True)}
     # Titles are read through the tenant policy; no other account history.
     with production_tenant(user["id"]) as db:
         if req.operation=="idea":
@@ -335,8 +353,8 @@ def production_job(req:ProductionRequest,user=Depends(account)):
             titles += [r[0] for r in db.execute("SELECT manifest->'outline'->>'title' FROM production_series ORDER BY updated_at DESC LIMIT 20").fetchall()]
             titles += [r[0] for r in db.execute("SELECT idea->>'title' FROM production_ideas ORDER BY created_at DESC LIMIT 20").fetchall()]
             req.history=list(dict.fromkeys(req.history+titles))[:20]
-    try:return queue.create(user["id"],"multi",None,{"production":req.model_dump(exclude_none=True)})
-    except AIError as e:raise HTTPException(429,e.code) from None
+    try:return queue.create(user["id"],"multi",None,{"production":req.model_dump(exclude_none=True)},idempotency_key,original)
+    except AIError as e:raise queue_error(e) from None
 
 @app.get("/api/production/series")
 def list_series(user=Depends(account)):
