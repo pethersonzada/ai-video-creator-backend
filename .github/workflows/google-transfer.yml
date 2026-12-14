@@ -1,36 +1,11 @@
-name: Transfer approved Google OAuth release
+name: google-transfer (retired)
 on:
-  push:
-    branches: [feat/google-oidc]
-    paths: [deploy/google-request.txt]
+  workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: oracle-ai-video-ops
-  cancel-in-progress: false
 jobs:
-  transfer:
+  retired:
+    if: ${{ false }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Verify approved release data and transfer
-        env:
-          SSH_KEY: ${{ secrets.VM_OPS_SSH_KEY }}
-          SSH_HOST_KEY: ${{ secrets.VM_OPS_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          printf '%s\n' "$SSH_KEY" > "$tmp/key"
-          printf '%s\n' "$SSH_HOST_KEY" > "$tmp/known_hosts"
-          unset SSH_KEY SSH_HOST_KEY
-          bash deploy/build-google-bundle.sh
-          expected=$(tr -d '\r\n' < deploy/google-request.txt)
-          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
-          printf '%s  %s\n' "$expected" /tmp/google-release.tar | sha256sum --check
-          ssh -F /dev/null -T -i "$tmp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 ai-video-ops@137.131.243.114 google-v1 < /tmp/google-release.tar
-          curl -fsS --max-time 10 https://137-131-243-114.sslip.io/ready
+      - run: echo "Retired; no credentials, remote calls or deployment."
