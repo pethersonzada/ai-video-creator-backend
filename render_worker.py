@@ -6,6 +6,7 @@ SQLite is a single-host proof of the worker boundary, not a replacement for Post
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -15,6 +16,8 @@ from typing import Protocol
 
 from cinema_direction import DirectionBoard
 from render_media import verify_media
+
+log = logging.getLogger("avc.render")
 
 ACTIVE = ("queued", "running", "cancel_requested")
 TERMINAL = ("completed", "failed", "cancelled", "interrupted")
@@ -180,6 +183,9 @@ class Ledger:
             return None
         ident, attempt = job["id"],job["attempts"]
         output = self.path(ident,attempt)
+        started = time.monotonic()
+        phase = "adapter"
+        log.warning("render phase=claimed profile=%s attempt=%d", job["profile"], attempt)
         error = "render_failed"
         digest = None
         size = None
@@ -197,6 +203,8 @@ class Ledger:
             if row["frames"] != row["total"] or not row["total"]:
                 raise RenderError("incomplete_frames")
             cues=sum(1 for scene in job["board"]["scenes"] for shot in scene["shots"] if shot.get("silence") is None)
+            phase = "media_validation"
+            log.warning("render phase=media_validation elapsed_s=%.1f", time.monotonic()-started)
             validation = verify_media(output,job["profile"],row["total"],cues)
             validation["srt_digest"]=sha256(output.with_suffix(".srt").read_bytes()).hexdigest()
             expected = (1080,1920) if job["profile"]=="cinema-1080" else (720,1280)
@@ -211,9 +219,9 @@ class Ledger:
                     digest.update(chunk)
                 digest = digest.hexdigest()
             error = None
-        except Exception:
-            # Do not persist arbitrary renderer messages (they may include paths or secrets).
-            pass
+        except Exception as exc:
+            # Only class name, fixed phase, and timing; never exception text or storyboard.
+            log.warning("render phase=%s exception=%s elapsed_s=%.1f", phase, type(exc).__name__, time.monotonic()-started)
         with self.tx() as db:
             row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
             if row["attempts"] != attempt or row["state"] not in ("running","cancel_requested"):
@@ -237,6 +245,7 @@ class Ledger:
                 os.chmod(output.with_suffix('.srt'),0o600)
             db.execute("""UPDATE tasks SET state=?,error=?,bytes=?,digest=?,validation=?,updated=?
                           WHERE id=?""",(state,error,size,digest,json.dumps(validation),self.clock(),ident))
+        log.warning("render phase=terminal state=%s elapsed_s=%.1f", state, time.monotonic()-started)
         return state
 
     def open_result(self, account, ident, kind='mp4'):
