@@ -6,6 +6,7 @@ validates the MP4/SRT before publishing a result.
 """
 import json
 import logging
+import re
 import os
 from pathlib import Path
 import signal
@@ -20,7 +21,42 @@ from render_worker import RenderError, MAX_FRAMES, MAX_BYTES
 log = logging.getLogger('avc.render')
 
 
+# Strict allowlist: never relay arbitrary child output, filenames or error messages.
+METRIC = re.compile(r"AVC_RENDER (?:voice_start|voice_done|render_start|render_done|verify_done|encoder_done|mux_done) elapsed_ms=[0-9]{1,10}|AVC_RENDER frames_start total=[0-9]{1,4}|AVC_RENDER frames_progress done=[0-9]{1,4} total=[0-9]{1,4} elapsed_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}|AVC_RENDER metrics pose_ms=[0-9]{1,10} submit_ms=[0-9]{1,10} readback_ms=[0-9]{1,10} transfer_ms=[0-9]{1,10} drain_ms=[0-9]{1,10}")
+
 class AtelierRenderer:
+    @staticmethod
+    def _metrics(stream):
+        while True:
+            pos = stream.tell()
+            line = stream.readline(4096)
+            if not line:
+                return
+            if not line.endswith(b"\n"):
+                if len(line) < 4096:
+                    stream.seek(pos)
+                    return
+                # A long line cannot be a valid metric. Discard its remainder.
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(4096)
+                continue
+            text = line.decode("ascii", errors="replace").strip()
+            if METRIC.fullmatch(text):
+                log.warning("%s", text)
+
+    @staticmethod
+    def _resources(pid):
+        # Process-group RSS is a sum, not proportional set size; CPU is a ps lifetime average.
+        try:
+            report = subprocess.run(["ps","-eo","pgid=,rss=,pcpu="], capture_output=True,
+                                    text=True, check=True, timeout=3)
+            rows = [line.split() for line in report.stdout.splitlines()]
+            group = [(int(r[1]),float(r[2])) for r in rows if len(r)==3 and r[0]==str(pid)]
+            log.warning("atelier phase=resources processes=%d rss_kib_sum=%d cpu_pct_sum=%.1f",
+                        len(group),sum(r[0] for r in group),sum(r[1] for r in group))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            log.warning("atelier phase=resources unavailable")
+
     def __init__(self, checkout, assets, python, node="/usr/bin/node", timeout=1650):
         self.web = Path(checkout).resolve(strict=True) / "web"
         self.entry = (self.web / "atelier/render-production.mjs").resolve(strict=True)
@@ -79,21 +115,32 @@ class AtelierRenderer:
             env["AVC_ATELIER_PYTHON"] = str(self.python)
             started = time.monotonic()
             log.warning('atelier phase=process_start profile=%s', profile)
-            process = subprocess.Popen(
+            metrics_path = Path(temp) / 'metrics.log'
+            metrics_out = metrics_path.open('wb')
+            metrics_in = metrics_path.open('rb')
+            try:
+                process = subprocess.Popen(
                 [str(self.node), str(self.entry), str(path), str(output), str(self.assets), profile],
                 cwd=self.web, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
+                    stdout=metrics_out, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            except BaseException:
+                metrics_out.close()
+                metrics_in.close()
+                raise
             try:
                 next_report = started + 15
                 while process.poll() is None:
+                    self._metrics(metrics_in)
                     now = time.monotonic()
                     if now >= next_report:
                         log.warning('atelier phase=process_active elapsed_s=%.1f', now-started)
+                        self._resources(process.pid)
                         next_report = now + 15
                     if cancelled() or time.monotonic() >= deadline:
                         raise RenderError("cancelled_or_expired")
                     time.sleep(.25)
+                self._metrics(metrics_in)
                 log.warning('atelier phase=process_exit elapsed_s=%.1f exit_code=%s', time.monotonic()-started, process.returncode)
                 if process.returncode != 0:
                     raise RenderError("atelier_stage_failed")
@@ -120,4 +167,8 @@ class AtelierRenderer:
                 output.with_suffix(".srt").unlink(missing_ok=True)
                 raise
             finally:
-                self._stop(process)
+                try:
+                    self._stop(process)
+                finally:
+                    metrics_out.close()
+                    metrics_in.close()
