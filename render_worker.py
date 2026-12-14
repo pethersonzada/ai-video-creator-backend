@@ -27,6 +27,7 @@ MAX_ACTIVE_TOTAL = 8
 MAX_ATTEMPTS = 2
 MAX_SECONDS = 1800
 MAX_BYTES = 128 * 1024 * 1024
+PHASES = ("preparing", "voice", "render_preparation", "rendering", "encoding", "validation")
 
 class RenderError(ValueError):
     pass
@@ -51,6 +52,11 @@ class Ledger:
             db.execute("CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state,created)")
             if "source_job" not in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
                 db.execute("ALTER TABLE tasks ADD COLUMN source_job TEXT")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+            for name, definition in (("phase","TEXT"), ("processed_frames","INTEGER NOT NULL DEFAULT 0"),
+                                     ("planned_frames","INTEGER NOT NULL DEFAULT 0"), ("started","REAL"), ("finished","REAL")):
+                if name not in columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN "+name+" "+definition)
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_source ON tasks(account,source_job,profile) WHERE source_job IS NOT NULL")
         os.chmod(self.db, 0o600)
 
@@ -68,12 +74,17 @@ class Ledger:
         finally:
             db.close()
 
-    @staticmethod
-    def public(row):
+    def public(self, row):
         if row is None:
             return None
-        return {k: row[k] for k in ("id","profile","state","frames","total","attempts",
+        result = {k: row[k] for k in ("id","profile","state","frames","total","attempts",
                                     "created","updated","error","bytes","digest")}
+        result.update(phase=row["phase"], processedFrames=row["processed_frames"],
+                      plannedFrames=row["planned_frames"],
+                      validatedFrames=row["frames"] if row["state"]=="completed" else 0,
+                      elapsedSeconds=None if row["started"] is None else max(0,int(
+                          (row["finished"] if row["finished"] is not None else self.clock())-row["started"])))
+        return result
 
     def submit(self, account, board, profile, source_job=None):
         if not isinstance(account,str) or not 1 <= len(account) <= 128:
@@ -124,8 +135,8 @@ class Ledger:
             row = db.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
             if not row:
                 return None
-            db.execute("UPDATE tasks SET state='running',attempts=attempts+1,frames=0,total=0,updated=?,deadline=? WHERE id=?",
-                       (now,now+MAX_SECONDS,row["id"]))
+            db.execute("UPDATE tasks SET state='running',attempts=attempts+1,frames=0,total=0,phase='preparing',processed_frames=0,planned_frames=0,started=?,finished=NULL,updated=?,deadline=? WHERE id=?",
+                       (now,now,now+MAX_SECONDS,row["id"]))
             return {**self.public(row),"board":json.loads(row["board"]),"attempts":row["attempts"]+1,"state":"running"}
 
     def progress(self, ident, attempt, frames, total):
@@ -139,6 +150,30 @@ class Ledger:
             if frames < row["frames"] or row["total"] not in (0,total):
                 raise RenderError("non_monotonic_progress")
             db.execute("UPDATE tasks SET frames=?,total=?,updated=? WHERE id=?",(frames,total,now,ident))
+
+    def report_phase(self, ident, attempt, phase, processed=None, planned=None):
+        """Trusted adapter milestones; never count submitted frames as encoded or validated."""
+        if phase not in PHASES:
+            raise RenderError("unknown_phase")
+        if (processed is None) != (planned is None):
+            raise RenderError("invalid_phase_counts")
+        if processed is not None and (type(processed) is not int or type(planned) is not int or
+                not 0 <= processed <= planned <= MAX_FRAMES or planned == 0 or phase not in ("rendering","encoding")):
+            raise RenderError("invalid_phase_counts")
+        now = self.clock()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=?",(ident,)).fetchone()
+            if not row or row["state"]!="running" or row["attempts"]!=attempt or now>=row["deadline"]:
+                raise RenderError("cancelled_or_expired")
+            if row["phase"] in PHASES and PHASES.index(phase)<PHASES.index(row["phase"]):
+                raise RenderError("phase_regression")
+            p,t=row["processed_frames"],row["planned_frames"]
+            if processed is not None:
+                if processed<p or t not in (0,planned):
+                    raise RenderError("non_monotonic_progress")
+                p,t=processed,planned
+            db.execute("UPDATE tasks SET phase=?,processed_frames=?,planned_frames=?,updated=? WHERE id=?",
+                       (phase,p,t,now,ident))
 
     def cancelled(self, ident, attempt):
         with self.tx() as db:
@@ -156,8 +191,8 @@ class Ledger:
         """Call only after confirming previous process exited; no implicit replay."""
         with self.tx() as db:
             db.execute("""UPDATE tasks SET state=CASE state WHEN 'cancel_requested' THEN 'cancelled'
-                       ELSE 'interrupted' END,error='restart',updated=?
-                       WHERE state IN ('running','cancel_requested')""",(self.clock(),))
+                       ELSE 'interrupted' END,error='restart',updated=?,finished=?
+                       WHERE state IN ('running','cancel_requested')""",(self.clock(),self.clock()))
 
     def retry(self, account, ident):
         with self.tx() as db:
@@ -168,7 +203,7 @@ class Ledger:
                 raise RenderError("queue_limit")
             if db.execute("SELECT count(*) FROM tasks WHERE account=? AND state IN ('queued','running','cancel_requested')",(account,)).fetchone()[0] >= MAX_ACTIVE_ACCOUNT:
                 raise RenderError("queue_limit")
-            db.execute("UPDATE tasks SET state='queued',error=NULL,frames=0,total=0,updated=? WHERE id=?",(self.clock(),ident))
+            db.execute("UPDATE tasks SET state='queued',error=NULL,frames=0,total=0,phase=NULL,processed_frames=0,planned_frames=0,started=NULL,finished=NULL,updated=? WHERE id=?",(self.clock(),ident))
         return self.get(account,ident)
 
     def path(self, ident, attempt):
@@ -191,9 +226,14 @@ class Ledger:
         size = None
         validation = None
         try:
-            adapter.render(job["board"],job["profile"],output,
-                           lambda f,t:self.progress(ident,attempt,f,t),
-                           lambda:self.cancelled(ident,attempt))
+            args=(job["board"],job["profile"],output,
+                  lambda f,t:self.progress(ident,attempt,f,t),
+                  lambda:self.cancelled(ident,attempt))
+            phased=getattr(adapter,"render_with_phases",None)
+            if phased is None:
+                adapter.render(*args)
+            else:
+                phased(*args,lambda phase,p=None,t=None:self.report_phase(ident,attempt,phase,p,t))
             if self.cancelled(ident,attempt):
                 raise RenderError("cancelled_or_expired")
             if output.is_symlink() or not output.is_file() or not 0 < output.stat().st_size <= MAX_BYTES:
@@ -203,6 +243,7 @@ class Ledger:
             if row["frames"] != row["total"] or not row["total"]:
                 raise RenderError("incomplete_frames")
             cues=sum(1 for scene in job["board"]["scenes"] for shot in scene["shots"] if shot.get("silence") is None)
+            self.report_phase(ident,attempt,"validation")
             phase = "media_validation"
             log.warning("render phase=media_validation elapsed_s=%.1f", time.monotonic()-started)
             validation = verify_media(output,job["profile"],row["total"],cues)
@@ -243,8 +284,8 @@ class Ledger:
             else:
                 os.chmod(output,0o600)
                 os.chmod(output.with_suffix('.srt'),0o600)
-            db.execute("""UPDATE tasks SET state=?,error=?,bytes=?,digest=?,validation=?,updated=?
-                          WHERE id=?""",(state,error,size,digest,json.dumps(validation),self.clock(),ident))
+            db.execute("""UPDATE tasks SET state=?,error=?,bytes=?,digest=?,validation=?,updated=?,finished=?
+                          WHERE id=?""",(state,error,size,digest,json.dumps(validation),self.clock(),self.clock(),ident))
         log.warning("render phase=terminal state=%s elapsed_s=%.1f", state, time.monotonic()-started)
         return state
 
