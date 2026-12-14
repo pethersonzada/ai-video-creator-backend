@@ -1,7 +1,7 @@
 name: Operation reconciliation (free public runner)
 on:
   push:
-    branches: [fix/operation-reconciliation]
+    branches: [fix/operation-reconciliation, fix/render-phase-progress]
   workflow_dispatch:
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
           mkdir -p recovery-evidence
           git rev-parse HEAD > recovery-evidence/revision.txt
           export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
-          /tmp/avc-recovery/bin/python -m unittest -v test_operation_reconciliation test_render_observability 2>&1 | tee recovery-evidence/tests.txt
+          /tmp/avc-recovery/bin/python -m unittest -v test_operation_reconciliation test_render_observability test_render_phase_progress 2>&1 | tee recovery-evidence/tests.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
