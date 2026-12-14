@@ -3,6 +3,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from render_worker import Ledger, RenderError
+from render_media import MediaValidationError, verify_media
 from test_cinema_direction import sample
 
 class Adapter:
@@ -68,6 +69,21 @@ class WorkerTest(unittest.TestCase):
         with self.assertRaises(RenderError):self.ledger.progress(job["id"],1,1,3)
         self.now+=1801
         self.assertTrue(self.ledger.cancelled(job["id"],1))
+    def test_media_rejection_has_safe_reason_and_remains_unavailable(self):
+        class InvalidSubtitle(Adapter):
+            def render(self,board,profile,output,progress,cancelled):
+                super().render(board,profile,output,progress,cancelled)
+                output.with_suffix(".srt").write_text("1\\n00:00:00,000 --> 00:00:00,999\\nPrivate fixture.\\n")
+        ident=self.submit()
+        with self.assertLogs("avc.render",level="WARNING") as logs:
+            self.assertEqual(self.ledger.run_one(InvalidSubtitle()),"failed")
+        self.assertIn("validation_code=subtitle_timing"," ".join(logs.output))
+        self.assertNotIn("Private fixture"," ".join(logs.output))
+        with self.assertRaises(RenderError):self.ledger.open_result("alice",ident)
+        self.assertFalse(self.ledger.path(ident,1).exists())
+        self.assertFalse(self.ledger.path(ident,1).with_suffix(".srt").exists())
+        self.assertEqual(self.ledger.get("alice",ident)["validatedFrames"],0)
+
     def test_bad_output_never_downloadable(self):
         class Bad(Adapter):
             def render(self,board,profile,output,progress,cancelled):
