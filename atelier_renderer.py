@@ -55,7 +55,7 @@ class AtelierRenderer:
                         values=dict(item.split("=") for item in text.split()[2:])
                         done,total=int(values["done"]),int(values["total"])
                         phase("encoding" if done==total else "rendering",done,total)
-                    elif name=="render_done":
+                    elif name in ("mux_done","render_done"):
                         phase("validation")
 
     @staticmethod
