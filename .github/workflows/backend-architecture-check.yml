@@ -39,7 +39,7 @@ jobs:
           /tmp/avc-jammy-venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
           export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
           mkdir -p candidate-artifacts
-          /tmp/avc-jammy-venv/bin/python -m unittest -v test_stage_diagnostics test_cinema_direction test_production test_candidate_integration 2>&1 | tee candidate-artifacts/integration.txt
+          /tmp/avc-jammy-venv/bin/python -m unittest -v test_stage_diagnostics test_cinema_direction test_production test_candidate_integration test_production_fallback test_trial_preservation 2>&1 | tee candidate-artifacts/integration.txt
       - name: Backup and isolated restore verification
         run: |
           set -euo pipefail

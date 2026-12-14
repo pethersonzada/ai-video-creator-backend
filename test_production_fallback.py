@@ -1,0 +1,69 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from ai_multi import AIError, Orchestrator
+from providers import Cancelled
+
+
+class ProductionFallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = SimpleNamespace(
+            store=SimpleNamespace(candidates=lambda: [
+                ("groq", "primary"), ("groq", "secondary"),
+                ("openrouter", "free"), ("cerebras", "trial"),
+            ]),
+            call=Mock(),
+        )
+
+    def generate(self, target="auto", cancelled=lambda: False):
+        request = {"production": {"operation": "idea", "category": "science", "target": target}}
+        return Orchestrator.generate_production(self.runner, request, cancelled)
+
+    def test_timeout_traverses_distinct_providers_before_retrying(self):
+        self.runner.call.side_effect = [
+            AIError("provider_timeout", True), AIError("provider_timeout", True), ({"title": "Lua"}, None)
+        ]
+        self.assertEqual("cerebras", self.generate()["provider"])
+        self.assertEqual(
+            ["groq", "openrouter", "cerebras"],
+            [call.args[0] for call in self.runner.call.call_args_list],
+        )
+
+    def test_explicit_provider_respects_two_attempt_limit(self):
+        self.runner.call.side_effect = AIError("provider_timeout", True)
+        with patch("ai_multi.time.sleep"), patch("ai_multi.time.monotonic", side_effect=[0, 2]):
+            with self.assertRaisesRegex(AIError, "provider_timeout"):
+                self.generate("groq")
+        self.assertEqual(2, self.runner.call.call_count)
+        self.assertTrue(all(call.args[:2] == ("groq", "primary") for call in self.runner.call.call_args_list))
+
+    def test_does_not_retry_after_cancellation(self):
+        self.runner.call.side_effect = AIError("provider_timeout", True)
+        with self.assertRaises(Cancelled):
+            self.generate(cancelled=lambda: self.runner.call.called)
+        self.runner.call.assert_called_once()
+
+    def test_blocked_provider_does_not_consume_remaining_candidates(self):
+        self.runner.store.candidates = lambda: [
+            ("groq", "primary"), ("groq", "secondary"),
+            ("openrouter", "primary"), ("openrouter", "secondary"),
+        ]
+        self.runner.call.side_effect = [
+            AIError("auth_failed"), AIError("provider_timeout", True), ({"title": "Lua"}, None)
+        ]
+        self.assertEqual("openrouter", self.generate()["provider"])
+        self.assertEqual([("groq", "primary"), ("openrouter", "primary"), ("openrouter", "secondary")],
+                         [call.args[:2] for call in self.runner.call.call_args_list])
+
+    def test_expired_trial_never_retried(self):
+        self.runner.store.candidates = lambda: [("cerebras", "trial"), ("groq", "primary")]
+        self.runner.call.side_effect = [AIError("trial_expired", True), ({"title": "Lua"}, None)]
+        self.assertEqual("groq", self.generate()["provider"])
+        self.assertEqual(2, self.runner.call.call_count)
+
+    def test_total_attempt_budget_is_never_exceeded(self):
+        self.runner.call.side_effect = AIError("provider_timeout", True)
+        with self.assertRaisesRegex(AIError, "provider_timeout"):
+            self.generate()
+        self.assertEqual(3, self.runner.call.call_count)

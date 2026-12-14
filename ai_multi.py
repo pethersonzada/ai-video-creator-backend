@@ -174,8 +174,12 @@ class Store:
             except ValueError:raise AIError("trial_expiry_invalid") from None
         if s.enabled and not s.free_attested:raise AIError("free_account_confirmation_required")
         with self.connect() as db:
-            old=db.execute("SELECT secret FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
+            old=db.execute("SELECT secret,trial_until FROM byok_provider_config WHERE provider=%s FOR UPDATE",(provider,)).fetchone()
             entered=s.key.get_secret_value()
+            # Disablement must retain the existing attestation for the same key.
+            # A replacement key does not inherit the old account's trial authorization.
+            if provider=="cerebras" and not s.enabled and old and not entered:
+                expiry=old[1]
             if entered:
                 if any(c.isspace() for c in entered) or len(entered)<12:raise AIError("invalid_key")
                 secret=self.encrypt(provider,entered)
@@ -325,34 +329,73 @@ class Orchestrator:
         candidates=self.store.candidates()
         if req.target!='auto':candidates=[(p,m) for p,m in candidates if p==req.target]
         if not candidates:raise AIError('selected_model_unavailable')
-        remaining=2 if req.target!='auto' else 3
-        last=None
-        blocked=set()
-        for p,m in candidates[:1 if req.target!='auto' else 3]:
-            if p in blocked:continue
-            for attempt in range(2):
-                if not remaining:raise last or AIError("attempt_budget_exhausted")
-                if cancelled():raise Cancelled()
-                remaining-=1
-                try:
-                    data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
-                    if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
-                    if req.operation=="episode":assert_episode(DirectionBoard.model_validate(data),req.outline,req.episode,req.duration)
-                    if req.operation=="scene":assert_scene(DirectionBoard.model_validate(data),req)
-                    return {"production":data,"operation":req.operation,"provider":p,"model":m,"budget_usd":0,
-                            "factual_status":"unverified" if req.category in ("science","curiosities","history","technology","education") else "fiction"}
-                except AIError as e:
-                    last=e
-                except (ValueError,ValidationError):
-                    last=AIError("production_contract_invalid",True)
-                if cancelled():raise Cancelled()
-                if last.code in ("auth_failed","billing_blocked","rate_limit","price_not_zero","local_quota","circuit_open","provider_disabled"):
-                    blocked.add(p)
-                if not last.retry or attempt or not remaining:break
-                until=time.monotonic()+1
-                while time.monotonic()<until:
-                    if cancelled():raise Cancelled()
+        attempt_limit = 2 if req.target != "auto" else 3
+        last = None
+        blocked = set()
+        retry = []
+        retried = set()
+        if req.target == "auto":
+            first_by_provider = {}
+            additional_models = []
+            for provider, model in candidates:
+                if provider in first_by_provider:
+                    additional_models.append((provider, model))
+                else:
+                    first_by_provider[provider] = model
+            pending = list(first_by_provider.items()) + additional_models
+        else:
+            pending = candidates[:1]
+        attempts = 0
+        payload = prompts(req)
+
+        while attempts < attempt_limit and (pending or retry):
+            if cancelled():
+                raise Cancelled()
+            if not pending:
+                pending, retry = retry, []
+                until = time.monotonic() + 1
+                while time.monotonic() < until:
+                    if cancelled():
+                        raise Cancelled()
                     time.sleep(.1)
+            provider, model = pending.pop(0)
+            if provider in blocked:
+                continue
+            attempts += 1
+            try:
+                data, _ = self.call(provider, model, "production-" + req.operation, payload, cancelled, False, contract)
+                if req.operation == "outline":
+                    assert_outline(Outline.model_validate(data), req)
+                if req.operation == "episode":
+                    assert_episode(DirectionBoard.model_validate(data), req.outline, req.episode, req.duration)
+                if req.operation == "scene":
+                    assert_scene(DirectionBoard.model_validate(data), req)
+                return {
+                    "production": data, "operation": req.operation, "provider": provider,
+                    "model": model, "budget_usd": 0,
+                    "request_context": {
+                        "theme": req.theme, "category": req.category, "duration": req.duration,
+                        "target": req.target,
+                    },
+                    "factual_status": "unverified" if req.category in (
+                        "science", "curiosities", "history", "technology", "education"
+                    ) else "fiction",
+                }
+            except AIError as exc:
+                last = exc
+            except (ValueError, ValidationError):
+                last = AIError("production_contract_invalid", True)
+            if cancelled():
+                raise Cancelled()
+            if last.code in (
+                "auth_failed", "billing_blocked", "rate_limit", "price_not_zero",
+                "local_quota", "circuit_open", "provider_disabled", "trial_expired",
+                "credential_unreadable", "credential_echo_blocked",
+            ):
+                blocked.add(provider)
+            elif last.retry and (provider, model) not in retried:
+                retried.add((provider, model))
+                retry.append((provider, model))
         raise last or AIError("selected_model_unavailable")
 
     def generate(self,request,cancelled):
