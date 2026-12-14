@@ -50,6 +50,7 @@ class Candidate(unittest.TestCase):
         data["episodes"]=[dict(data["episodes"][0],title="Parte "+str(i+1)) for i in range(raw["parts"])]
       if op=="scene":data=raw["board"];data["scenes"][raw["scene"]]["shots"][0]["camera"]["side"]=0.4
       return httpx.Response(200,json={"model":body["model"],"choices":[{"finish_reason":"stop","message":{"content":json.dumps(data)}}],"usage":{"cost":0,"prompt_tokens":100,"completion_tokens":50}})
+    source_jobs = {}
     def job(c,h,body):
       r=c.post("/api/production/jobs",headers=h,json=body);self.assertEqual(r.status_code,202,r.text)
       ident=r.json()["id"]
@@ -57,7 +58,9 @@ class Candidate(unittest.TestCase):
         result=c.get("/api/jobs/"+ident,headers=h).json()
         if result["status"] not in ("queued","running"):break
         time.sleep(.05)
-      self.assertEqual(result["status"],"succeeded",result);self.assertEqual(result["stage"],body["operation"]);return result["result"]
+      self.assertEqual(result["status"],"succeeded",result);self.assertEqual(result["stage"],body["operation"])
+      if body["operation"] == "episode":source_jobs[body["episode"]] = ident
+      return result["result"]
     with patch.object(api,"Orchestrator",side_effect=lambda store:Orchestrator(store,httpx.MockTransport(transport))),TestClient(api.app) as c:
       self.assertEqual(c.get("/ready").json(),{"status":"ready","release":"cinema-production-v1"})
       for origin in (WEB,ANDROID):
@@ -156,6 +159,50 @@ class Candidate(unittest.TestCase):
         board=job(c,h,{**req,"operation":"episode","outline":o,"episode":i})["production"]
         self.assertEqual(board["cast"],o["cast"])
         episodes.append({"id":"episode-"+str(i+1),"plan":plan,"board":board,"approved":i==0})
+      # Optional real-media acceptance on the free CI runner: the source is the actual
+      # authenticated API job above, never an arbitrary client-provided storyboard.
+      if os.environ.get("AVC_TEST_RENDER_CHECKOUT"):
+        import tempfile
+        from hashlib import sha256
+        from atelier_renderer import AtelierRenderer
+        from render_worker import Ledger
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,{"AVC_RENDER_ROOT":root}):
+          url="/api/jobs/"+source_jobs[0]+"/render"
+          self.assertEqual(c.post(url,headers=other,json={}).status_code,404)
+          self.assertEqual(c.post(url,headers=h,json={}).status_code,503)
+          Path(root,"worker.ready").touch()
+          self.assertTrue(c.get("/api/production/capabilities",headers=h).json()["taskRecovery"]["render"])
+          submitted=c.post(url,headers=h,json={})
+          self.assertEqual(submitted.status_code,202,submitted.text)
+          rid=submitted.json()["id"]
+          self.assertEqual(c.post(url,headers=h,json={}).json()["id"],rid)
+          base="/api/renders/"+rid
+          self.assertEqual(c.get(base+"/media",headers=h).status_code,404)
+          adapter=AtelierRenderer(os.environ["AVC_TEST_RENDER_CHECKOUT"],os.environ["AVC_TEST_RENDER_ASSETS"],
+                                   os.environ["AVC_TEST_RENDER_PYTHON"],os.environ["AVC_TEST_RENDER_NODE"])
+          store=Ledger(root)
+          self.assertEqual(store.run_one(adapter),"completed")
+          self.assertEqual(c.get(base,headers=other).status_code,404)
+          self.assertEqual(c.get(base+"/media",headers=other).status_code,404)
+          status=c.get(base,headers=h).json()
+          self.assertEqual(status["state"],"completed")
+          self.assertGreater(status["frames"],0)
+          media=c.get(base+"/media",headers=h)
+          self.assertEqual(media.status_code,200)
+          self.assertEqual(sha256(media.content).hexdigest(),status["digest"])
+          self.assertEqual(len(media.content),status["bytes"])
+          with store.open_result(str(uid),rid,"srt") as subs:
+            srt=subs.read()
+          for scene in episodes[0]["board"]["scenes"]:
+            for shot in scene["shots"]:
+              if shot["line"]:self.assertIn(shot["line"].encode(),srt)
+          evidence=Path(os.environ["AVC_TEST_RENDER_EVIDENCE"])
+          evidence.mkdir(parents=True,exist_ok=True)
+          (evidence/"authenticated-fixture.mp4").write_bytes(media.content)
+          (evidence/"authenticated-fixture.srt").write_bytes(srt)
+          (evidence/"result.json").write_text(json.dumps({"frames":status["frames"],"bytes":status["bytes"],"digest":status["digest"],
+            "providerTransport":"mock","voice":"kokoro","accountIsolation":"passed","source":"authenticated episode job"},indent=2))
+          print("PASS: authenticated outline/episode job -> Kokoro -> Atelier -> verified owner-only MP4")
       manifest={"version":1,"category":"suspense","duration":45,"seed":5,"outline":o,"episodes":episodes}
       r=c.post("/api/production/series",headers=h,json={"manifest":manifest});self.assertEqual(r.status_code,201,r.text)
       saved=r.json();ident=saved["id"]

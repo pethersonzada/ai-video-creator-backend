@@ -8,7 +8,7 @@ permissions:
 jobs:
   candidate:
     runs-on: ubuntu-22.04
-    timeout-minutes: 12
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:14
@@ -28,6 +28,33 @@ jobs:
           persist-credentials: false
       - name: Validate maintenance script syntax (no host operations)
         run: bash -n deploy/candidate-preflight.sh deploy/activate-candidate.sh && bash -n deploy/activate-candidate.sh
+      - name: Prepare pinned Atelier checkout and local voice models
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv ffmpeg
+          git clone --quiet --depth 1 --single-branch --branch feat/cinema-art-proof https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
+          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin e143735ba42f834b4ce99c2c17f45f5ee16d8ce3
+          git -C /tmp/avc-atelier checkout --quiet --detach e143735ba42f834b4ce99c2c17f45f5ee16d8ce3
+          python3 -m venv /tmp/avc-voice-env
+          /tmp/avc-voice-env/bin/pip install --only-binary=:all: 'onnxruntime==1.23.2' 'onnx==1.19.1' 'numpy==2.2.6' 'scipy==1.15.3'
+          cd /tmp/avc-atelier/web
+          npm ci --no-audit --no-fund
+          npm install --no-save --package-lock=false --no-audit --no-fund playwright@1.56.1
+          npx playwright install --with-deps chromium
+          assets=/tmp/avc-voice-assets/kokoro
+          mkdir -p "$assets/onnx" "$assets/voices"
+          base=https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231
+          for name in onnx/model_quantized.onnx tokenizer.json voices/pf_dora.bin voices/pm_alex.bin voices/pm_santa.bin; do
+            curl -fLsS --retry 2 --max-time 180 "$base/$name" -o "$assets/$name"
+          done
+          {
+            echo AVC_TEST_RENDER_CHECKOUT=/tmp/avc-atelier
+            echo AVC_TEST_RENDER_ASSETS=/tmp/avc-voice-assets
+            echo AVC_TEST_RENDER_PYTHON=/tmp/avc-voice-env/bin/python
+            echo AVC_TEST_RENDER_NODE="$(command -v node)"
+            echo AVC_TEST_RENDER_EVIDENCE="$GITHUB_WORKSPACE/candidate-artifacts"
+          } >> "$GITHUB_ENV"
       - name: Real database and HTTP contracts (mock provider transport)
         run: |
           set -o pipefail
