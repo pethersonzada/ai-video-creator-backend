@@ -1,7 +1,7 @@
-name: Architecture backend diagnostics (isolated database)
+name: Persistent task recovery (isolated database)
 on:
   push:
-    branches: [fix/byok-stage-diagnostics]
+    branches: [fix/persistent-job-recovery]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,14 +52,14 @@ jobs:
           restore="${CANDIDATE_ADMIN/ai_video_test/candidate_restore}"
           pg_restore --exit-on-error --no-owner --dbname="$restore" /tmp/candidate.dump
           for db in "$CANDIDATE_ADMIN" "$restore"; do
-            psql "$db" -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM accounts; SELECT count(*) FROM projects; SELECT count(*) FROM production_series; SELECT count(*) FROM byok_provider_config; SELECT md5(string_agg(manifest::text,',' ORDER BY id)) FROM production_series;" 
+            psql "$db" -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM accounts; SELECT count(*) FROM projects; SELECT count(*) FROM production_series; SELECT count(*) FROM byok_provider_config; SELECT count(*) FROM job_events; SELECT md5(string_agg(manifest::text,',' ORDER BY id)) FROM production_series;" 
           done > /tmp/counts
-          diff <(head -n 5 /tmp/counts) <(tail -n 5 /tmp/counts)
+          diff <(head -n 6 /tmp/counts) <(tail -n 6 /tmp/counts)
           echo 'PASS: isolated pg_dump/pg_restore and row/manifest checks' > candidate-artifacts/restore.txt
           rm -f /tmp/candidate.dump /tmp/candidate.sha /tmp/counts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: backend-diagnostics-evidence
+          name: persistent-job-recovery-evidence
           path: candidate-artifacts/
           retention-days: 14

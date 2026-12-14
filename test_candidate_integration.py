@@ -33,8 +33,10 @@ class Candidate(unittest.TestCase):
       db.execute("INSERT INTO accounts(id,username,password_hash,admin) VALUES(%s,'owner',%s,true)",(uid,HASH.hash(PASS)))
       pid=db.execute("INSERT INTO projects(account_id,title,storyboard) VALUES(%s,'Existing project',%s) RETURNING id",(uid,Jsonb(BOARD))).fetchone()[0]
       for _ in range(2):
-        for path in ("005_production.sql","006_google_oidc.sql","007_account_identity.sql"):db.execute(Path(path).read_text())
+        for path in ("005_production.sql","006_google_oidc.sql","007_account_identity.sql","008_task_recovery.sql"):db.execute(Path(path).read_text())
       db.execute("GRANT SELECT,INSERT,UPDATE,DELETE ON external_identities,oauth_transactions,oauth_enrollments,production_series,production_ideas TO candidate_runtime")
+      db.execute("GRANT SELECT,INSERT ON job_events TO candidate_runtime")
+      db.execute("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO candidate_runtime")
     seen=[]
     def transport(req):
       if req.url.path.endswith("/models"):
@@ -97,6 +99,55 @@ class Candidate(unittest.TestCase):
       p=next(p for p in c.get("/api/ai/providers",headers=other).json()["providers"] if p["id"]=="groq")
       self.assertFalse(p["configured"])
       self.assertEqual(c.post("/api/ai/providers/groq",headers=h,json={"models":[GROQ],"enabled":True,"free_attested":True,"rpm":20,"rpd":50}).status_code,200)
+      key=str(uuid.uuid4())
+      idem={**h,"Idempotency-Key":key}
+      body={"operation":"idea","category":"suspense","target":"groq"}
+      before=len(seen)
+      first=c.post("/api/production/jobs",headers=idem,json=body)
+      self.assertEqual(first.status_code,202,first.text)
+      jid=first.json()["id"]
+      def await_status(ident,want,auth=h):
+        for _ in range(200):
+          response=c.get("/api/jobs/"+ident,headers=auth)
+          self.assertEqual(response.status_code,200,response.text)
+          value=response.json()
+          if value["status"]==want:return value
+          time.sleep(.05)
+        self.fail("Unexpected terminal job status "+value["status"])
+      result=await_status(jid,"succeeded")
+      duplicate=c.post("/api/production/jobs",headers=idem,json=body)
+      self.assertEqual(duplicate.status_code,202,duplicate.text)
+      self.assertEqual(duplicate.json()["id"],jid)
+      self.assertEqual(len(seen),before+1)
+      self.assertEqual(result["attempt"],1)
+      self.assertEqual(c.post("/api/production/jobs",headers=idem,json={**body,"category":"horror"}).status_code,409)
+      isolated=c.post("/api/jobs",headers={**other,"Idempotency-Key":key},json={"provider":"assisted","storyboard":BOARD})
+      self.assertEqual(isolated.status_code,202,isolated.text);self.assertNotEqual(isolated.json()["id"],jid)
+      await_status(isolated.json()["id"],"succeeded",other)
+      self.assertEqual(c.get("/api/jobs/"+jid,headers=other).status_code,404)
+      resume_key={"Idempotency-Key":str(uuid.uuid4())}
+      self.assertEqual(c.post("/api/jobs/"+jid+"/resume",headers={**h,**resume_key},json={}).status_code,409)
+      self.assertEqual(c.post("/api/jobs/"+jid+"/resume",headers={**other,**resume_key},json={}).status_code,404)
+      interrupted=uuid.uuid4()
+      with psycopg.connect(ADMIN) as db:
+        db.execute("INSERT INTO video_jobs(id,account_id,provider,request,status,error_code,attempt) VALUES(%s,%s,'assisted',%s,'interrupted','restart',1)",(interrupted,uid,Jsonb({"storyboard":BOARD})))
+      r=c.post("/api/jobs/"+str(interrupted)+"/resume",headers={**h,**resume_key},json={})
+      self.assertEqual(r.status_code,202,r.text)
+      done=await_status(str(interrupted),"succeeded")
+      self.assertEqual(done["result"],BOARD);self.assertEqual(done["attempt"],2)
+      self.assertEqual(c.post("/api/jobs/"+str(interrupted)+"/resume",headers={**h,**resume_key},json={}).json()["id"],str(interrupted))
+      self.assertEqual(c.post("/api/jobs/"+str(interrupted)+"/resume",headers={**h,"Idempotency-Key":str(uuid.uuid4())},json={}).status_code,409)
+      events=c.get("/api/jobs/events",headers=h).json()
+      own=[e["status"] for e in events["events"] if e["jobId"]==jid]
+      self.assertEqual(own,["queued","running","succeeded"])
+      resumed=[e["status"] for e in events["events"] if e["jobId"]==str(interrupted)]
+      self.assertEqual(resumed,["interrupted","queued","running","succeeded"])
+      self.assertNotIn(isolated.json()["id"],[e["jobId"] for e in events["events"]])
+      self.assertNotIn(jid,[e["jobId"] for e in c.get("/api/jobs/events",headers=other).json()["events"]])
+      self.assertEqual(c.get("/api/jobs/events",headers=h,params={"after":events["nextCursor"]}).json()["events"],[])
+      self.assertNotIn("storyboard",events["events"][0].keys())
+      self.assertNotIn("fixture-key",json.dumps(events))
+
       req={"category":"suspense","theme":"Farol","duration":45,"parts":3,"narrator":"pm_santa","genre":"suspense","target":"groq"}
       source=" ".join(["Alguém desligou a luz."]*3)
       o=job(c,h,{**req,"operation":"outline","script":source})["production"]
