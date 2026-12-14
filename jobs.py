@@ -7,9 +7,9 @@ from providers import ACTIVE, Cancelled, InvalidStoryboard
 from ai_multi import AIError
 
 log = logging.getLogger("ai_video.jobs")
-FIELDS = "id,provider,model,status,error_code,created_at,updated_at"
+FIELDS = "id,provider,model,status,error_code,created_at,updated_at,CASE WHEN request->\'production\'->>\'operation\' IN (\'idea\',\'outline\',\'episode\',\'scene\') THEN request->\'production\'->>\'operation\' ELSE \'storyboard\' END"
 def snapshot(row):
-    return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt"),row))
+    return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt","stage"),row))
 
 class Queue:
     def __init__(self, connect, providers=None, tenant=None, multi_factory=None):
@@ -118,6 +118,9 @@ class Queue:
         except Cancelled:
             self.finish(job_id,"interrupted" if self.stop.is_set() else "cancelled")
         except AIError as e:
+            stage=(request.get("production") or {}).get("operation")
+            if stage not in ("idea","outline","episode","scene"):stage="storyboard"
+            log.warning("job_failed id=%s provider=%s stage=%s code=%s",job_id,provider,stage,e.code)
             self.finish(job_id,'failed',error=e.code)
         except InvalidStoryboard:
             self.finish(job_id,"failed",error="invalid_storyboard")

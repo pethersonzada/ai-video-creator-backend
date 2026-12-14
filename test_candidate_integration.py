@@ -55,7 +55,7 @@ class Candidate(unittest.TestCase):
         result=c.get("/api/jobs/"+ident,headers=h).json()
         if result["status"] not in ("queued","running"):break
         time.sleep(.05)
-      self.assertEqual(result["status"],"succeeded",result);return result["result"]
+      self.assertEqual(result["status"],"succeeded",result);self.assertEqual(result["stage"],body["operation"]);return result["result"]
     with patch.object(api,"Orchestrator",side_effect=lambda store:Orchestrator(store,httpx.MockTransport(transport))),TestClient(api.app) as c:
       self.assertEqual(c.get("/ready").json(),{"status":"ready","release":"cinema-production-v1"})
       for origin in (WEB,ANDROID):
@@ -83,6 +83,20 @@ class Candidate(unittest.TestCase):
       self.assertNotIn("fixture-key-not-real",c.get("/api/ai/providers",headers=h).text)
       self.assertFalse(any(p["configured"] for p in c.get("/api/ai/providers",headers=other).json()["providers"] if "configured" in p))
       self.assertEqual(seen,["api.groq.com","openrouter.ai"])
+      with psycopg.connect(ADMIN) as db:
+        original=db.execute("SELECT secret FROM byok_provider_config WHERE account_id=%s AND provider='groq'",(uid,)).fetchone()[0]
+      r=c.post("/api/ai/providers/groq",headers=h,json={"models":[],"enabled":False})
+      self.assertEqual(r.status_code,200,r.text)
+      p=next(p for p in c.get("/api/ai/providers",headers=h).json()["providers"] if p["id"]=="groq")
+      self.assertTrue(p["configured"]);self.assertFalse(p["enabled"]);self.assertEqual(p["models"],[])
+      with psycopg.connect(ADMIN) as db:
+        self.assertEqual(db.execute("SELECT secret FROM byok_provider_config WHERE account_id=%s AND provider='groq'",(uid,)).fetchone()[0],original)
+      r=c.post("/api/ai/providers/groq",headers=h,json={"models":[],"enabled":True,"free_attested":True})
+      self.assertEqual(r.status_code,422);self.assertEqual(r.json()["detail"],"enabled_requires_model")
+      self.assertEqual(c.post("/api/ai/providers/groq",headers=other,json={"models":[],"enabled":False}).status_code,200)
+      p=next(p for p in c.get("/api/ai/providers",headers=other).json()["providers"] if p["id"]=="groq")
+      self.assertFalse(p["configured"])
+      self.assertEqual(c.post("/api/ai/providers/groq",headers=h,json={"models":[GROQ],"enabled":True,"free_attested":True,"rpm":20,"rpd":50}).status_code,200)
       req={"category":"suspense","theme":"Farol","duration":45,"parts":3,"narrator":"pm_santa","genre":"suspense","target":"groq"}
       source=" ".join(["Alguém desligou a luz."]*3)
       o=job(c,h,{**req,"operation":"outline","script":source})["production"]

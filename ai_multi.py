@@ -42,7 +42,7 @@ class Board(Strict):
     beats: list[Beat]=Field(min_length=6,max_length=14)
 class Settings(Strict):
     key: SecretStr=Field(default=SecretStr(""),max_length=512)
-    models: list[str]=Field(min_length=1,max_length=2)
+    models: list[str]=Field(max_length=2)
     enabled: bool=False
     free_attested: bool=False
     trial_until: str|None=None
@@ -162,6 +162,7 @@ class Store:
         except (InvalidTag,UnicodeError):raise AIError("credential_unreadable") from None
     def config(self,provider,s):
         if provider not in MODELS:raise AIError("provider_disabled")
+        if s.enabled and not s.models:raise AIError("enabled_requires_model")
         for model in s.models:guard_model(provider,model)
         if len(set(s.models))!=len(s.models):raise AIError("duplicate_model")
         expiry=None
@@ -179,8 +180,9 @@ class Store:
                 if any(c.isspace() for c in entered) or len(entered)<12:raise AIError("invalid_key")
                 secret=self.encrypt(provider,entered)
             elif old:secret=old[0]
+            elif not s.enabled and not s.models:return
             else:raise AIError("key_required")
-            if entered:db.execute("DELETE FROM byok_cache")
+            db.execute("DELETE FROM byok_cache")
             db.execute("""INSERT INTO byok_provider_config(provider,secret,models,enabled,free_attested,trial_until,rpm,rpd)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_id,provider) DO UPDATE SET secret=excluded.secret,models=excluded.models,
             enabled=excluded.enabled,free_attested=excluded.free_attested,trial_until=excluded.trial_until,rpm=excluded.rpm,rpd=excluded.rpd,
@@ -243,7 +245,7 @@ class Store:
                 db.execute("UPDATE byok_provider_config SET failures=0,blocked_until=NULL WHERE provider=%s",(p,))
             elif status in ('billing_blocked','price_not_zero'):
                 db.execute("UPDATE byok_provider_config SET enabled=false,failures=failures+1 WHERE provider=%s",(p,))
-            elif status in ("rate_limit","upstream","network","invalid_storyboard","invalid_json","auth_failed","price_not_zero","model_unavailable","structured_output_unavailable","billing_blocked"):
+            elif status in ("rate_limit","upstream","network","provider_timeout","invalid_provider_response","upstream_deadline","incomplete_output","invalid_storyboard","invalid_json","auth_failed","price_not_zero","model_unavailable","structured_output_unavailable","billing_blocked"):
                 delay=max(delay,900 if status in ("auth_failed","billing_blocked","price_not_zero") else 0)
                 db.execute("""UPDATE byok_provider_config SET failures=failures+1,
                     blocked_until=CASE WHEN %s>0 THEN now()+%s*interval '1 second'
@@ -298,7 +300,12 @@ class Orchestrator:
                 status="ok";return board,False
         except Cancelled:status="cancelled";raise
         except AIError as e:status=e.code;delay=e.delay;raise
-        except (httpx.HTTPError,ValueError,KeyError,TypeError,IndexError,InvalidOperation):raise AIError("network",True) from None
+        except httpx.TimeoutException:
+            status="provider_timeout";raise AIError(status,True) from None
+        except httpx.HTTPError:
+            status="network";raise AIError(status,True) from None
+        except (ValueError,KeyError,TypeError,IndexError,AttributeError,InvalidOperation):
+            status="invalid_provider_response";raise AIError(status,True) from None
         finally:self.store.finish(id,p,status,round((time.monotonic()-start)*1000),usage,delay)
     @staticmethod
     def check(r):
@@ -318,17 +325,35 @@ class Orchestrator:
         candidates=self.store.candidates()
         if req.target!='auto':candidates=[(p,m) for p,m in candidates if p==req.target]
         if not candidates:raise AIError('selected_model_unavailable')
+        remaining=2 if req.target!='auto' else 3
+        last=None
+        blocked=set()
         for p,m in candidates[:1 if req.target!='auto' else 3]:
-            try:
-                data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
-                if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
-                if req.operation=="episode":assert_episode(DirectionBoard.model_validate(data),req.outline,req.episode,req.duration)
-                if req.operation=="scene":assert_scene(DirectionBoard.model_validate(data),req)
-                return {"production":data,"operation":req.operation,"provider":p,"model":m,"budget_usd":0,
-                        "factual_status":"unverified" if req.category in ("science","curiosities","history","technology","education") else "fiction"}
-            except (AIError,ValueError):
+            if p in blocked:continue
+            for attempt in range(2):
+                if not remaining:raise last or AIError("attempt_budget_exhausted")
                 if cancelled():raise Cancelled()
-        raise AIError("production_generation_failed")
+                remaining-=1
+                try:
+                    data,_=self.call(p,m,"production-"+req.operation,prompts(req),cancelled,False,contract)
+                    if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
+                    if req.operation=="episode":assert_episode(DirectionBoard.model_validate(data),req.outline,req.episode,req.duration)
+                    if req.operation=="scene":assert_scene(DirectionBoard.model_validate(data),req)
+                    return {"production":data,"operation":req.operation,"provider":p,"model":m,"budget_usd":0,
+                            "factual_status":"unverified" if req.category in ("science","curiosities","history","technology","education") else "fiction"}
+                except AIError as e:
+                    last=e
+                except (ValueError,ValidationError):
+                    last=AIError("production_contract_invalid",True)
+                if cancelled():raise Cancelled()
+                if last.code in ("auth_failed","billing_blocked","rate_limit","price_not_zero","local_quota","circuit_open","provider_disabled"):
+                    blocked.add(p)
+                if not last.retry or attempt or not remaining:break
+                until=time.monotonic()+1
+                while time.monotonic()<until:
+                    if cancelled():raise Cancelled()
+                    time.sleep(.1)
+        raise last or AIError("selected_model_unavailable")
 
     def generate(self,request,cancelled):
         if "production" in request:return self.generate_production(request,cancelled)
@@ -350,7 +375,7 @@ class Orchestrator:
         previous=None;trace=[];used=set();used_providers=set();attempts=0
         for stage in stages:
             ordered=sorted(self.store.candidates(),key=lambda x:(x[0] in used_providers,x in used,candidates.index(x) if x in candidates else 999))
-            success=False
+            success=False;last=None
             for p,m in ordered:
                 for attempt in range(2):
                     if cancelled():raise Cancelled()
@@ -361,11 +386,12 @@ class Orchestrator:
                         trace.append({"stage":stage,"provider":p,"model":m,"cache":hit})
                         used.add((p,m));used_providers.add(p);success=True;break
                     except AIError as e:
+                        last=e
                         if not e.retry or attempt:break
                         until=time.monotonic()+1+random.random()
                         while time.monotonic()<until:
                             if cancelled():raise Cancelled()
                             time.sleep(.1)
                 if success:break
-            if not success:raise AIError("no_available_provider")
+            if not success:raise last or AIError("no_available_provider")
         return {"board":previous,"contract":contract,"duration":duration,"mode":mode,"trace":trace,"budget_usd":0,"distinct_models":len(used),"distinct_providers":len(used_providers)}
