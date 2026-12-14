@@ -166,6 +166,37 @@ class Candidate(unittest.TestCase):
         board=job(c,h,{**req,"operation":"episode","outline":o,"episode":i})["production"]
         self.assertEqual(board["cast"],o["cast"])
         episodes.append({"id":"episode-"+str(i+1),"plan":plan,"board":board,"approved":i==0})
+      # The native library can save/reopen a completed storyboard, rename without
+      # changing its content, remove only the library copy, and save it again.
+      self.assertTrue(c.get("/api/production/capabilities",headers=h).json()["projectLibrary"])
+      save_url="/api/jobs/"+source_jobs[0]+"/project"
+      self.assertEqual(c.post(save_url,headers=other,json={}).status_code,404)
+      self.assertEqual(c.post(save_url,json={}).status_code,401)
+      saved_project=c.post(save_url,headers=h,json={})
+      self.assertEqual(saved_project.status_code,201,saved_project.text)
+      saved_project=saved_project.json();project_id=saved_project["id"]
+      self.assertEqual(c.post(save_url,headers=h,json={}).json(),saved_project)
+      project_url="/api/projects/"+str(project_id)
+      self.assertEqual(c.get(project_url,headers=h).json()["storyboard"],episodes[0]["board"])
+      self.assertEqual(c.get(project_url,headers=other).status_code,404)
+      rename={"expectedTitle":saved_project["title"],"title":"Farol revisado"}
+      self.assertEqual(c.post(project_url+"/rename",headers=other,json=rename).status_code,404)
+      self.assertEqual(c.post(project_url+"/rename",headers=h,json=rename).status_code,200)
+      self.assertEqual(c.post(project_url+"/rename",headers=h,json=rename).status_code,200)
+      self.assertEqual(c.post(project_url+"/rename",headers=h,json={**rename,"title":"Nome obsoleto"}).status_code,409)
+      self.assertEqual(c.get(project_url,headers=h).json()["storyboard"],episodes[0]["board"])
+      self.assertEqual(c.post(save_url,headers=h,json={}).json()["title"],"Farol revisado")
+      removal={"expectedTitle":"Farol revisado"}
+      self.assertEqual(c.post(project_url+"/remove",headers=other,json=removal).status_code,404)
+      self.assertEqual(c.post(project_url+"/remove",headers=h,json={"expectedTitle":"Obsoleto"}).status_code,409)
+      self.assertEqual(c.post("/api/projects/"+str(pid)+"/remove",headers=h,json={"expectedTitle":"Existing project"}).status_code,409)
+      self.assertEqual(c.post(project_url+"/remove",headers=h,json=removal).status_code,200)
+      self.assertEqual(c.get(project_url,headers=h).status_code,404)
+      self.assertEqual(c.get("/api/jobs/"+source_jobs[0],headers=h).json()["result"]["production"],episodes[0]["board"])
+      restored=c.post(save_url,headers=h,json={})
+      self.assertEqual(restored.status_code,201,restored.text)
+      self.assertEqual(c.get("/api/projects/"+str(restored.json()["id"]),headers=h).json()["storyboard"],episodes[0]["board"])
+      print("PASS: directed project save, duplicate retry, owner rename, stale-write guard, recoverable library removal, legacy preservation")
       # Optional real-media acceptance on the free CI runner: the source is the actual
       # authenticated API job above, never an arbitrary client-provided storyboard.
       if os.environ.get("AVC_TEST_RENDER_CHECKOUT"):

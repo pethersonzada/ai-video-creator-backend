@@ -11,6 +11,7 @@ from accounts import Accounts, Login, Register
 from google_oidc import Google, Start, Link, Finish, Enrollment, Password, available
 from ai_multi import Store, Orchestrator, Settings, Rating, AIError, MODELS, THEMES
 from providers import catalog, validate_storyboard, InvalidStoryboard
+from cinema_direction import DirectionBoard
 from contextlib import asynccontextmanager, contextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -228,6 +229,66 @@ def project(project_id: int,user=Depends(account)):
         raise HTTPException(404, "Projeto não encontrado.")
     return dict(zip(("id", "title", "storyboard"), row))
 
+# The library stores a copy of a completed, account-owned directed storyboard.
+# Repeated save is idempotent for exact storyboard content; never accept a client-supplied board here.
+@app.post("/api/jobs/{job_id}/project",status_code=201)
+def save_directed_project(job_id: uuid.UUID,user=Depends(account)):
+    uid=user["id"]
+    with tenant_connect(uid) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))",(str(uid),))
+        row=db.execute("SELECT status,result FROM video_jobs WHERE account_id=%s AND id=%s",(uid,job_id)).fetchone()
+        if row is None:raise HTTPException(404,"Produção não encontrada.")
+        result=row[1] or {}
+        if row[0]!="succeeded" or result.get("operation") not in ("episode","scene"):
+            raise HTTPException(409,"Conclua o storyboard antes de salvar.")
+        try:
+            board=result["production"]
+            title=DirectionBoard.model_validate(board).title.strip()
+            if not 1<=len(title)<=160 or len(json.dumps(board,ensure_ascii=False,allow_nan=False).encode())>480*1024:
+                raise ValueError("project bounds")
+        except (ValueError,TypeError,KeyError):
+            raise HTTPException(422,"Storyboard dirigido inválido.") from None
+        existing=db.execute("SELECT id,title FROM projects WHERE account_id=%s AND storyboard=%s ORDER BY id DESC LIMIT 1",(uid,Jsonb(board))).fetchone()
+        if existing:return {"id":existing[0],"title":existing[1]}
+        if db.execute("SELECT count(*) FROM projects WHERE account_id=%s",(uid,)).fetchone()[0]>=200:
+            raise HTTPException(429,"Limite de projetos.")
+        saved=db.execute("INSERT INTO projects(account_id,title,storyboard) VALUES(%s,%s,%s) RETURNING id,title",(uid,title,Jsonb(board))).fetchone()
+        return {"id":saved[0],"title":saved[1]}
+
+class ProjectRename(BaseModel):
+    title:str=Field(min_length=1,max_length=160)
+    expectedTitle:str=Field(min_length=1,max_length=160)
+
+class ProjectRemove(BaseModel):
+    expectedTitle:str=Field(min_length=1,max_length=160)
+
+@app.post("/api/projects/{project_id}/rename")
+def rename_project(project_id:int,req:ProjectRename,user=Depends(account)):
+    title=req.title.strip()
+    if not title or any(ord(c)<32 for c in title):raise HTTPException(422,"Nome inválido.")
+    uid=user["id"]
+    with tenant_connect(uid) as db:
+        row=db.execute("SELECT title FROM projects WHERE account_id=%s AND id=%s FOR UPDATE",(uid,project_id)).fetchone()
+        if row is None:raise HTTPException(404,"Projeto não encontrado.")
+        if row[0]==title:return {"id":project_id,"title":title}
+        if row[0]!=req.expectedTitle:raise HTTPException(409,"Projeto alterado em outra sessão.")
+        db.execute("UPDATE projects SET title=%s WHERE account_id=%s AND id=%s",(title,uid,project_id))
+    return {"id":project_id,"title":title}
+
+@app.post("/api/projects/{project_id}/remove")
+def remove_saved_project(project_id:int,req:ProjectRemove,user=Depends(account)):
+    uid=user["id"]
+    with tenant_connect(uid) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))",(str(uid),))
+        row=db.execute("SELECT title,storyboard FROM projects WHERE account_id=%s AND id=%s FOR UPDATE",(uid,project_id)).fetchone()
+        if row is None:raise HTTPException(404,"Projeto não encontrado.")
+        if row[0]!=req.expectedTitle:raise HTTPException(409,"Projeto alterado em outra sessão.")
+        source=db.execute("""SELECT 1 FROM video_jobs WHERE account_id=%s AND status='succeeded'
+            AND result->>'operation' IN ('episode','scene') AND result->'production'=%s LIMIT 1""",(uid,Jsonb(row[1]))).fetchone()
+        if not source:raise HTTPException(409,"Projeto sem produção recuperável; preservado.")
+        db.execute("DELETE FROM projects WHERE account_id=%s AND id=%s",(uid,project_id))
+    return {"removed":True}
+
 
 class JobRequest(BaseModel):
     provider: str = Field(min_length=1,max_length=40)
@@ -355,7 +416,7 @@ app.include_router(device_router(account, lambda uid, ident: queue.get(uid, iden
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"projectLibrary":True,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
