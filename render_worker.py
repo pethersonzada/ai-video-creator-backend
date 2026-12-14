@@ -46,6 +46,9 @@ class Ledger:
                 created REAL NOT NULL, updated REAL NOT NULL, deadline REAL,
                 error TEXT, bytes INTEGER, digest TEXT, validation TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state,created)")
+            if "source_job" not in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN source_job TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_source ON tasks(account,source_job,profile) WHERE source_job IS NOT NULL")
         os.chmod(self.db, 0o600)
 
     @contextmanager
@@ -69,30 +72,46 @@ class Ledger:
         return {k: row[k] for k in ("id","profile","state","frames","total","attempts",
                                     "created","updated","error","bytes","digest")}
 
-    def submit(self, account, board, profile):
+    def submit(self, account, board, profile, source_job=None):
         if not isinstance(account,str) or not 1 <= len(account) <= 128:
             raise RenderError("account")
         if profile not in ("economy-720","cinema-720","cinema-1080"):
             raise RenderError("profile")
+        if source_job is not None and str(uuid.UUID(source_job)) != source_job:
+            raise RenderError("source_job")
         raw = json.dumps(board, ensure_ascii=False, allow_nan=False)
         if len(raw.encode()) > 96_000:
             raise RenderError("board_size")
         validated = DirectionBoard.model_validate_json(raw).model_dump_json(exclude_none=True)
         now, ident = self.clock(), str(uuid.uuid4())
         with self.tx() as db:
+            if source_job is not None:
+                old = db.execute("SELECT * FROM tasks WHERE account=? AND source_job=? AND profile=?",
+                                 (account,source_job,profile)).fetchone()
+                if old:
+                    if old["board"] != validated:
+                        raise RenderError("source_changed")
+                    return self.public(old)
+            if db.execute("SELECT count(*) FROM tasks").fetchone()[0] >= 64:
+                raise RenderError("storage_limit")
             for where, args, cap in (("",(),MAX_ACTIVE_TOTAL),("AND account=?",(account,),MAX_ACTIVE_ACCOUNT)):
                 n = db.execute("SELECT count(*) FROM tasks WHERE state IN ('queued','running','cancel_requested') "+where,args).fetchone()[0]
                 if n >= cap:
                     raise RenderError("queue_limit")
             if db.execute("SELECT count(*) FROM tasks WHERE account=? AND created>?",(account,now-86400)).fetchone()[0] >= 10:
                 raise RenderError("daily_limit")
-            db.execute("INSERT INTO tasks(id,account,board,profile,state,created,updated) VALUES(?,?,?,?,'queued',?,?)",
-                       (ident,account,validated,profile,now,now))
+            db.execute("INSERT INTO tasks(id,account,board,profile,state,created,updated,source_job) VALUES(?,?,?,?,'queued',?,?,?)",
+                       (ident,account,validated,profile,now,now,source_job))
         return self.get(account,ident)
 
     def get(self, account, ident):
         with self.tx() as db:
             return self.public(db.execute("SELECT * FROM tasks WHERE account=? AND id=?",(account,ident)).fetchone())
+
+    def for_source(self, account, source_job, profile):
+        with self.tx() as db:
+            return self.public(db.execute("SELECT * FROM tasks WHERE account=? AND source_job=? AND profile=?",
+                                          (account,source_job,profile)).fetchone())
 
     def claim(self):
         now = self.clock()

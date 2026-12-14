@@ -337,10 +337,13 @@ def production_tenant(uid):
 class SeriesWrite(BaseModel):
     manifest:Manifest
     revision:int=Field(default=0,ge=0)
+from render_api import available as render_available, make_router as render_router
+app.include_router(render_router(account, lambda uid, ident: queue.get(uid, ident) if queue else None))
+
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":False,"render":False}}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter"],"budgetUsd":0,"taskRecovery":{"idempotency":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available()}}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
