@@ -34,8 +34,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-venv ffmpeg
           git clone --quiet --depth 1 --single-branch --branch feat/cinema-art-proof https://github.com/pethersonzada/ai-video-creator-frontend.git /tmp/avc-atelier
-          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin e143735ba42f834b4ce99c2c17f45f5ee16d8ce3
-          git -C /tmp/avc-atelier checkout --quiet --detach e143735ba42f834b4ce99c2c17f45f5ee16d8ce3
+          git -C /tmp/avc-atelier fetch --quiet --depth 1 origin 2e7eb9ff1d48641cb2ffce74532dac33c13f9f46
+          git -C /tmp/avc-atelier checkout --quiet --detach 2e7eb9ff1d48641cb2ffce74532dac33c13f9f46
           python3 -m venv /tmp/avc-voice-env
           /tmp/avc-voice-env/bin/pip install --only-binary=:all: 'onnxruntime==1.23.2' 'onnx==1.19.1' 'numpy==2.2.6' 'scipy==1.15.3'
           cd /tmp/avc-atelier/web
