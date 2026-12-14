@@ -21,8 +21,12 @@ class AtelierRenderer:
         self.web = Path(checkout).resolve(strict=True) / "web"
         self.entry = (self.web / "atelier/render-production.mjs").resolve(strict=True)
         self.assets = Path(assets).resolve(strict=True)
-        self.python = Path(python).resolve(strict=True)
-        self.node = Path(node).resolve(strict=True)
+        # Python's venv launcher must keep its original path: resolving its symlink
+        # bypasses pyvenv.cfg and silently selects the system interpreter.
+        self.python = Path(python).absolute()
+        self.node = Path(node).absolute()
+        if not self.python.is_file() or not self.node.is_file():
+            raise RenderError("atelier_executable_unavailable")
         if not self.entry.is_file() or not self.assets.is_dir():
             raise RenderError("atelier_assets_unavailable")
         if not 1 <= timeout <= 1650:

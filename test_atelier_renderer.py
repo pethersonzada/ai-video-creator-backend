@@ -22,6 +22,14 @@ class AtelierRendererTest(unittest.TestCase):
         self.renderer = AtelierRenderer(self.root, self.root / "assets", sys.executable, sys.executable)
         self.out = self.root / "result.mp4"
 
+    def test_virtualenv_launcher_path_is_preserved(self):
+        launcher = self.root / "venv/bin/python"
+        launcher.parent.mkdir(parents=True)
+        launcher.symlink_to(sys.executable)
+        renderer = AtelierRenderer(self.root, self.root / "assets", launcher, sys.executable)
+        self.assertEqual(renderer.python, launcher.absolute())
+        self.assertNotEqual(renderer.python, launcher.resolve())
+
     def test_cancelled_does_not_start_process(self):
         with patch("atelier_renderer.subprocess.Popen") as spawn:
             with self.assertRaisesRegex(RenderError, "cancelled_or_expired"):
