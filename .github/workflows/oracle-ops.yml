@@ -7,9 +7,6 @@ on:
         required: true
         type: choice
         options: [diagnostic, swap, infra-v1]
-  push:
-    branches: [main]
-    paths: [deploy/ops-request.txt]
 permissions:
   contents: read
 concurrency:
@@ -17,8 +14,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   operate:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    if: github.repository == 'pethersonzada/ai-video-creator-backend' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == 'pethersonzada' && github.triggering_actor == 'pethersonzada'
+    environment: oracle-operations
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Executar operacao restrita
@@ -29,16 +27,9 @@ jobs:
           MANUAL_OPERATION: ${{ inputs.operation }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set +x
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            request=$(curl --fail --silent --show-error \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H 'Accept: application/vnd.github.raw+json' \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/deploy/ops-request.txt?ref=$GITHUB_SHA")
-            operation=$(printf '%s\n' "$request" | head -n 1)
-          else
-            operation="$MANUAL_OPERATION"
-          fi
+          operation="$MANUAL_OPERATION"
           case "$operation" in diagnostic|swap|infra-v1) ;; *) echo 'Operacao nao autorizada'; exit 1;; esac
           [[ -n "$SSH_KEY" && -n "$SSH_HOST_KEY" ]] || { echo 'Configure os dois secrets de deploy.'; exit 1; }
           tmp=$(mktemp -d)
@@ -51,21 +42,25 @@ jobs:
               -H 'Accept: application/vnd.github.raw+json' \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/deploy/infra-v1.sh?ref=$GITHUB_SHA" > "$tmp/infra.sh"
             bash -n "$tmp/infra.sh"
-            sha256sum "$tmp/infra.sh"
+            sha256sum "$tmp/infra.sh" > "$tmp/infra.sha256"
           else
             : > "$tmp/infra.sh"
           fi
           unset SSH_KEY GH_TOKEN
-          ssh -F /dev/null -T -i "$tmp/key" \
+          if ! ssh -F /dev/null -T -i "$tmp/key" \
             -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
             -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-            ai-video-ops@137.131.243.114 "$operation" < "$tmp/infra.sh"
+            ai-video-ops@137.131.243.114 "$operation" < "$tmp/infra.sh" > "$tmp/operation.log" 2>&1; then
+            echo "Restricted operation failed. Inspect the server through the owner-only channel."
+            exit 1
+          fi
+          echo "Restricted operation completed; raw administrative output not published."
           if [[ "$operation" == infra-v1 ]]; then
             echo "=== External TLS verification ==="
             for i in {1..12}; do
-              if curl -fsS --max-time 5 https://137-131-243-114.sslip.io/ready; then
-                echo; curl -fsS --max-time 5 https://137-131-243-114.sslip.io/health; echo
+              if curl -fsS --max-time 5 https://137-131-243-114.sslip.io/ready > /dev/null && curl -fsS --max-time 5 https://137-131-243-114.sslip.io/health > /dev/null; then
+                echo "External HTTPS verified"
                 exit 0
               fi
               sleep 5
