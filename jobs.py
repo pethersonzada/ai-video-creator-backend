@@ -1,4 +1,6 @@
 """A single persistent worker. No provider keys, arbitrary commands or server rendering."""
+import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -7,9 +9,9 @@ from providers import ACTIVE, Cancelled, InvalidStoryboard
 from ai_multi import AIError
 
 log = logging.getLogger("ai_video.jobs")
-FIELDS = "id,provider,model,status,error_code,created_at,updated_at,CASE WHEN request->\'production\'->>\'operation\' IN (\'idea\',\'outline\',\'episode\',\'scene\') THEN request->\'production\'->>\'operation\' ELSE \'storyboard\' END"
+FIELDS = "id,provider,model,status,error_code,created_at,updated_at,CASE WHEN request->\'production\'->>\'operation\' IN (\'idea\',\'outline\',\'episode\',\'scene\') THEN request->\'production\'->>\'operation\' ELSE \'storyboard\' END,attempt"
 def snapshot(row):
-    return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt","stage"),row))
+    return dict(zip(("id","provider","model","status","errorCode","createdAt","updatedAt","stage","attempt"),row))
 
 class Queue:
     def __init__(self, connect, providers=None, tenant=None, multi_factory=None):
@@ -24,7 +26,7 @@ class Queue:
     def start(self):
         # A crash cannot be mistaken for success; no automatic replay of paid/network inference.
         with self.connect() as db:
-            db.execute("UPDATE video_jobs SET status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,error_code='restart',updated_at=now() WHERE status IN ('running','cancel_requested')")
+            db.execute("UPDATE video_jobs SET status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,error_code=CASE WHEN status='cancel_requested' THEN NULL ELSE 'restart' END,updated_at=now() WHERE status IN ('running','cancel_requested')")
         self.thread = threading.Thread(target=self.loop, name="storyboard-queue", daemon=True)
         self.thread.start()
 
@@ -34,21 +36,57 @@ class Queue:
         if self.thread:
             self.thread.join(timeout=5)
 
-    def create(self, account_id, provider, model, request):
+    def create(self, account_id, provider, model, request, idempotency_key=None, original_request=None):
         if provider not in self.providers and not (provider=='multi' and self.multi_factory):
             raise ValueError("provider_disabled")
-        job_id = uuid.uuid4()
+        fingerprint=hashlib.sha256(json.dumps([provider,model,request if original_request is None else original_request],
+            sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+        job_id=uuid.uuid4()
         with self.connect() as db:
             db.execute('SELECT pg_advisory_xact_lock(4210883)')
-            if db.execute("SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')").fetchone()[0]>=8:
-                raise AIError('queue_full')
-            if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND status IN ('queued','running','cancel_requested')",(account_id,)).fetchone()[0]>=2:raise AIError('account_queue_full')
+            if idempotency_key is not None:
+                old=db.execute("SELECT "+FIELDS+",request_fingerprint FROM video_jobs WHERE account_id=%s AND idempotency_key=%s",(account_id,idempotency_key)).fetchone()
+                if old:
+                    if old[-1]!=fingerprint:raise AIError("idempotency_conflict")
+                    return snapshot(old[:-1])
+            self.check_capacity(db,account_id)
             if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND created_at>now()-interval '1 day'",(account_id,)).fetchone()[0]>=30:raise AIError('account_job_limit')
-            row = db.execute(
-                "INSERT INTO video_jobs (id,account_id,provider,model,request,status) VALUES (%s,%s,%s,%s,%s,'queued') RETURNING "+FIELDS,
-                (job_id,account_id,provider,model,Jsonb(request))).fetchone()
+            row=db.execute(
+                "INSERT INTO video_jobs (id,account_id,provider,model,request,status,idempotency_key,request_fingerprint) VALUES (%s,%s,%s,%s,%s,'queued',%s,%s) RETURNING "+FIELDS,
+                (job_id,account_id,provider,model,Jsonb(request),idempotency_key,fingerprint if idempotency_key is not None else None)).fetchone()
         self.wake.set()
         return snapshot(row)
+
+    @staticmethod
+    def check_capacity(db,account_id):
+        if db.execute("SELECT count(*) FROM video_jobs WHERE status IN ('queued','running','cancel_requested')").fetchone()[0]>=8:
+            raise AIError('queue_full')
+        if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND status IN ('queued','running','cancel_requested')",(account_id,)).fetchone()[0]>=2:
+            raise AIError('account_queue_full')
+
+    def resume(self,account_id,job_id,resume_key):
+        # Explicit authenticated request only; never replay due to a polling failure.
+        with self.connect() as db:
+            db.execute('SELECT pg_advisory_xact_lock(4210883)')
+            old=db.execute("SELECT "+FIELDS+",resume_key FROM video_jobs WHERE account_id=%s AND id=%s FOR UPDATE",(account_id,job_id)).fetchone()
+            if not old:return None
+            current=snapshot(old[:-1])
+            if old[-1]==resume_key:return current
+            retryable={"provider_timeout","network","upstream","upstream_deadline","incomplete_output","invalid_provider_response","production_contract_invalid","invalid_storyboard"}
+            if current["status"]!="interrupted" and not (current["status"]=="failed" and current["errorCode"] in retryable):
+                raise AIError("job_not_resumable")
+            if current["attempt"]>=2 or old[-1] is not None:raise AIError("resume_limit")
+            self.check_capacity(db,account_id)
+            row=db.execute("UPDATE video_jobs SET status='queued',error_code=NULL,result=NULL,resume_key=%s,updated_at=now() WHERE account_id=%s AND id=%s RETURNING "+FIELDS,
+                           (resume_key,account_id,job_id)).fetchone()
+        self.wake.set()
+        return snapshot(row)
+
+    def events(self,account_id,after):
+        with self.tenant(account_id) as db:
+            rows=db.execute("SELECT id,job_id,status,stage,attempt,error_code,occurred_at FROM job_events WHERE account_id=%s AND id>%s ORDER BY id LIMIT 100",(account_id,after)).fetchall()
+        events=[dict(zip(("id","jobId","status","stage","attempt","errorCode","occurredAt"),r)) for r in rows]
+        return {"events":events,"nextCursor":events[-1]["id"] if events else after}
 
     def list(self,account_id):
         with self.tenant(account_id) as db:
@@ -86,7 +124,7 @@ class Queue:
                   AND NOT EXISTS (SELECT FROM video_jobs WHERE status IN ('running','cancel_requested'))
                   ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
                 )
-                UPDATE video_jobs j SET status='running',updated_at=now()
+                UPDATE video_jobs j SET status='running',attempt=j.attempt+1,updated_at=now()
                 FROM candidate WHERE j.id=candidate.id
                 RETURNING j.id,j.provider,j.request,j.account_id
             """).fetchone()
