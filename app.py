@@ -99,7 +99,10 @@ class LimitBody:
 async def no_cache(request,call_next):
     if request.method=='POST' and request.url.path.startswith('/api/'):
         origin=request.headers.get('origin')
-        if origin is not None and (origin not in os.getenv('APP_ORIGINS','').split() or request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json'):
+        local_redemption = (request.url.path == '/api/device-render/redeem' and
+                            origin == 'https://137-131-243-114.sslip.io' and
+                            os.environ.get('AVC_DEVICE_RENDER') == '1')
+        if origin is not None and ((origin not in os.getenv('APP_ORIGINS','').split() and not local_redemption) or request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json'):
             return JSONResponse({'detail':'Origem ou formato não autorizado.'},status_code=403,headers={'Cache-Control':'no-store'})
     response=await call_next(request)
     if request.url.path.startswith('/api/'):

@@ -210,7 +210,8 @@ class Candidate(unittest.TestCase):
         grant=c.post(url,headers=h,json={})
         self.assertEqual(grant.status_code,200,grant.text)
         ticket=grant.json()["ticket"]
-        redeemed=c.post("/api/device-render/redeem",json={"ticket":ticket})
+        self.assertEqual(c.post("/api/device-render/redeem",headers={"Origin":"https://evil.invalid"},json={"ticket":ticket}).status_code,403)
+        redeemed=c.post("/api/device-render/redeem",headers={"Origin":"https://137-131-243-114.sslip.io"},json={"ticket":ticket})
         self.assertEqual(redeemed.status_code,200,redeemed.text)
         self.assertEqual(redeemed.json()["board"],episodes[0]["board"])
         self.assertEqual(c.post("/api/device-render/redeem",json={"ticket":ticket}).status_code,401)
