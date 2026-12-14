@@ -336,6 +336,16 @@ def job_events(after:int=0,user=Depends(account)):
     if not 0<=after<=9223372036854775807:raise HTTPException(422,"Cursor inválido.")
     return queue.events(user["id"],after)
 
+@app.get("/api/jobs/by-idempotency/{key}")
+def recover_job(key: uuid.UUID, user=Depends(account)):
+    if queue is None:
+        raise HTTPException(503,"Fila indisponível.")
+    result=queue.by_idempotency_key(user["id"],key)
+    # A miss is only an observation; a concurrent POST may still commit.
+    if result is None:
+        raise HTTPException(404,"Tarefa não encontrada.")
+    return result
+
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: uuid.UUID,user=Depends(account)):
     result=queue.get(user['id'],job_id)
