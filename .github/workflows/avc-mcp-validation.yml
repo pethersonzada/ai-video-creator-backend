@@ -1,0 +1,26 @@
+name: AVC MCP read-only validation
+on:
+  push:
+    branches: [infra/avc-mcp-readonly]
+    paths: ['deploy/mcp/**','.github/workflows/avc-mcp-validation.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Isolated tests, no access to Oracle or real credentials
+        env:
+          AVC_CLERK_ISSUER: https://fixture.clerk.accounts.dev
+          AVC_OWNER_SUB: user_fixture0123456789
+        run: |
+          bash -n deploy/mcp/bootstrap.sh
+          sh -n deploy/mcp/dispatch.sh
+          python3 -m venv /tmp/avc-mcp-test
+          /tmp/avc-mcp-test/bin/pip --isolated install --only-binary=:all: -r deploy/mcp/requirements.txt
+          /tmp/avc-mcp-test/bin/python -m py_compile deploy/mcp/avc_inspect.py deploy/mcp/server.py
+          /tmp/avc-mcp-test/bin/python -B deploy/mcp/test_mcp.py

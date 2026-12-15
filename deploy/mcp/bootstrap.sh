@@ -71,7 +71,7 @@ useradd --system --no-create-home --home-dir /var/lib/avc-mcp-ssh --shell /bin/s
 install -d -m 0755 "$dest" /var/lib/avc-mcp-ssh /var/lib/avc-mcp-ssh/.ssh
 install -d -m 0700 "$config"
 for f in server.py requirements.txt test_mcp.py;do install -m 0644 "$src/$f" "$dest/$f";done
-install -m 0755 "$src/inspect.py" "$dest/inspect.py"
+install -m 0755 "$src/avc_inspect.py" "$dest/avc_inspect.py"
 install -m 0755 "$src/dispatch.sh" "$dest/dispatch.sh"
 # Install wheels as the unprivileged runtime identity, then make the environment root-owned.
 install -d -o avc-mcp-runtime -g avc-mcp-runtime -m 0755 "$dest/venv"
@@ -79,7 +79,7 @@ runuser -u avc-mcp-runtime -- python3 -m venv "$dest/venv"
 runuser -u avc-mcp-runtime -- "$dest/venv/bin/pip" --isolated install --no-cache-dir --only-binary=:all: -r "$dest/requirements.txt"
 chown -R root:root "$dest/venv"
 chmod -R go-w "$dest/venv"
-AVC_CLERK_ISSUER="$issuer" AVC_OWNER_SUB="$owner" "$dest/venv/bin/python" -B "$dest/test_mcp.py"
+runuser -u avc-mcp-runtime -- env AVC_CLERK_ISSUER="$issuer" AVC_OWNER_SUB="$owner" "$dest/venv/bin/python" -B "$dest/test_mcp.py"
 ssh-keygen -q -t ed25519 -N '' -C avc-mcp-loopback -f "$tmp/identity"
 printf 'restrict,from="127.0.0.1",command="/opt/avc-mcp/dispatch.sh" %s\n' "$(cat "$tmp/identity.pub")" > /var/lib/avc-mcp-ssh/.ssh/authorized_keys
 chmod 0644 /var/lib/avc-mcp-ssh/.ssh/authorized_keys
@@ -93,7 +93,7 @@ chmod 0755 "$config"
 } > "$config/environment"
 chmod 0600 "$config/environment"
 rm -f "$tmp/identity" "$tmp/identity.pub"
-printf '%s\n' 'avc-mcp-ssh ALL=(root) NOPASSWD: /opt/avc-mcp/inspect.py ssh_ping, /opt/avc-mcp/inspect.py server_status, /opt/avc-mcp/inspect.py resource_usage, /opt/avc-mcp/inspect.py service_status, /opt/avc-mcp/inspect.py read_logs, /opt/avc-mcp/inspect.py worker_status, /opt/avc-mcp/inspect.py queue_status, /opt/avc-mcp/inspect.py backup_status, /opt/avc-mcp/inspect.py health_check' > "$tmp/sudoers"
+printf '%s\n' 'avc-mcp-ssh ALL=(root) NOPASSWD: /opt/avc-mcp/avc_inspect.py ssh_ping, /opt/avc-mcp/avc_inspect.py server_status, /opt/avc-mcp/avc_inspect.py resource_usage, /opt/avc-mcp/avc_inspect.py service_status, /opt/avc-mcp/avc_inspect.py read_logs, /opt/avc-mcp/avc_inspect.py worker_status, /opt/avc-mcp/avc_inspect.py queue_status, /opt/avc-mcp/avc_inspect.py backup_status, /opt/avc-mcp/avc_inspect.py health_check' > "$tmp/sudoers"
 visudo -cf "$tmp/sudoers"
 install -m 0440 "$tmp/sudoers" /etc/sudoers.d/avc-mcp
 install -m 0644 "$src/avc-mcp.service" /etc/systemd/system/avc-mcp.service
@@ -105,8 +105,8 @@ source "$config/environment"
 set +a
 runuser -u avc-mcp-runtime -- "$dest/venv/bin/python" -B -c 'import sys;sys.path.insert(0,"/opt/avc-mcp");from server import ssh_call; print(ssh_call("ssh_ping"));print(ssh_call("queue_status"))'
 unset AVC_SSH_KEY_B64 AVC_OWNER_SUB AVC_CLERK_ISSUER
-systemctl enable --now avc-mcp
 started=1
+systemctl enable --now avc-mcp
 for i in $(seq 1 20);do
   if curl -fsS --max-time 2 http://127.0.0.1:8093/.well-known/oauth-protected-resource/mcp > "$tmp/local.json";then break;fi
   sleep 1
@@ -115,8 +115,12 @@ done
 [[ $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8093/mcp) == 401 ]]
 # Never overwrite a concurrent Caddy change.
 cmp -s "$caddy" /var/backups/avc-mcp/Caddyfile.before
-cp "$tmp/Caddyfile" "$caddy"
 changed=1
+newcaddy=$(mktemp /etc/caddy/.avc-mcp.XXXXXX)
+cat "$tmp/Caddyfile" > "$newcaddy"
+chmod --reference="$caddy" "$newcaddy"
+chown --reference="$caddy" "$newcaddy"
+mv -f "$newcaddy" "$caddy"
 systemctl reload caddy
 curl -fsS --max-time 10 https://137-131-243-114.sslip.io/.well-known/oauth-protected-resource/mcp
 echo
