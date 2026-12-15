@@ -1,0 +1,30 @@
+[Unit]
+Description=AVC authenticated remote executor
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/avc-remote/pairing.token
+
+[Service]
+Type=simple
+User=avc-executor
+Group=avc-executor
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/avc-remote/browsers
+Environment=PATH=/opt/avc-remote/node/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+WorkingDirectory=/var/lib/avc-executor
+LoadCredential=pairing.token:/etc/avc-remote/pairing.token
+ExecStart=/opt/avc-remote/api/bin/python /opt/avc-remote/backend/paired_agent.py --authorized-provider oci-always-free --url https://137-131-243-114.sslip.io --token-file %d/pairing.token --ca /etc/ssl/certs/ca-certificates.crt --checkout /opt/avc-remote/atelier --assets /opt/avc-remote/assets --python /opt/avc-remote/voice/bin/python --node /opt/avc-remote/node/bin/node
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/avc-executor
+MemoryMax=9G
+MemorySwapMax=0
+CPUQuota=200%
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

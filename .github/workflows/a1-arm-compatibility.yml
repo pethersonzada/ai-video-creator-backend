@@ -1,0 +1,34 @@
+name: Native ARM64 compatibility for A1 remote executor
+on:
+  push:
+    branches: [feat/remote-owner-a1]
+    paths: ['deploy/install-a1-executor.sh','deploy/avc-remote-executor.service','tests/arm_pipeline_gate.py','.github/workflows/a1-arm-compatibility.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm64:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact executor on disposable ARM test host (no token, no production access)
+        run: sudo bash deploy/install-a1-executor.sh --new-a1-executor
+      - name: Actual native ARM media compatibility
+        run: |
+          mkdir -p arm-evidence
+          lscpu > arm-evidence/cpu.txt
+          export PLAYWRIGHT_BROWSERS_PATH=/opt/avc-remote/browsers
+          export PATH=/opt/avc-remote/node/bin:$PATH
+          export AVC_BACKEND_CHECKOUT=/opt/avc-remote/backend AVC_TEST_RENDER_CHECKOUT=/opt/avc-remote/atelier AVC_TEST_RENDER_ASSETS=/opt/avc-remote/assets AVC_TEST_RENDER_PYTHON=/opt/avc-remote/voice/bin/python AVC_TEST_RENDER_NODE=/opt/avc-remote/node/bin/node
+          /opt/avc-remote/api/bin/python tests/arm_pipeline_gate.py arm-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: arm64-compatibility-evidence
+          path: arm-evidence/
+          if-no-files-found: warn
+          retention-days: 7
