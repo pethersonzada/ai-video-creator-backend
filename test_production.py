@@ -70,3 +70,14 @@ class ProductionTest(unittest.TestCase):
         req=Request(operation="outline",category="suspense",theme=text)
         self.assertEqual(json.loads(prompts(req)[1]["content"])["theme"],text)
         with self.assertRaises(ValueError):Request(operation="outline",category="suspense",theme=text+"x")
+
+    def test_episode_prompt_has_lossless_spoken_lines(self):
+        from production import prompts,screenplay_lines,norm
+        source="A personagem caminha pelo corredor. "*70
+        lines=screenplay_lines(source)
+        self.assertEqual(norm(" ".join(lines)),norm(source))
+        self.assertTrue(all(len(line)<=175 for line in lines))
+        o=Outline.model_validate(outline())
+        req=Request(operation="episode",category="suspense",theme="Farol",outline=o,episode=0,duration=45)
+        data=json.loads(prompts(req)[1]["content"])
+        self.assertEqual(data["required_lines"],["Alguém desligou a luz."])

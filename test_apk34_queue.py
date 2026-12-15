@@ -52,6 +52,7 @@ class APK34QueueTest(unittest.TestCase):
             new=responses[0].json()["id"]
             self.assertEqual(new,responses[1].json()["id"])
             self.assertNotEqual(new,str(failed))
+            self.assertEqual(client.post("/api/jobs/"+str(failed)+"/resume",headers={**h,"Idempotency-Key":str(uuid.uuid4())},json={}).status_code,409)
             with psycopg.connect(admin) as db:
                 self.assertEqual(db.execute("SELECT request FROM video_jobs WHERE id=%s",(new,)).fetchone()[0],db.execute("SELECT request FROM video_jobs WHERE id=%s",(failed,)).fetchone()[0])
             self.assertEqual(client.get("/api/jobs/"+str(ident),headers=h).json()["status"],"succeeded")

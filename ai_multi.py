@@ -17,9 +17,14 @@ from providers import Cancelled
 from cinema_direction import DirectionBoard
 from production import IDEA, SERIES, Idea, Outline, Request as ProductionRequest, prompts, assert_outline, assert_episode, assert_scene
 
+# Reviewed current public catalog (2026-12-15). Keep legacy IDs accepted
+# for persisted configurations, but substitute only within an already-enabled
+# explicitly free-attested OpenRouter account. Every call checks live pricing.
+OPENROUTER_LEGACY=("openai/gpt-oss-20b:free","openai/gpt-oss-120b:free")
+OPENROUTER_CURRENT=("meta/muse-ember-1.1:free","nvidia/nemotron-3.5-super-vl:free")
 MODELS={
  "groq":("openai/gpt-oss-20b","openai/gpt-oss-120b"),
- "openrouter":("openai/gpt-oss-20b:free","openai/gpt-oss-120b:free"),
+ "openrouter":OPENROUTER_CURRENT+OPENROUTER_LEGACY,
  "cerebras":("gpt-oss-120b",),
 }
 URLS={"groq":"https://api.groq.com/openai/v1","openrouter":"https://openrouter.ai/api/v1","cerebras":"https://api.cerebras.ai/v1"}
@@ -78,10 +83,26 @@ def parse_board(raw,contract=VERSION):
         return b.model_dump()
     except ValidationError as exc:
         # Only field names and error types; never include user/provider text.
-        issues=tuple(".".join(str(p) for p in e["loc"])+":"+e["type"] for e in exc.errors(include_input=False,include_context=False,include_url=False)[:8])
+        schema={IDEA:Idea,SERIES:Outline,CINEMA:DirectionBoard}.get(contract,Board).model_json_schema()
+        known=set(schema.get("properties",{}))
+        for model_schema in schema.get("$defs",{}).values():known.update(model_schema.get("properties",{}))
+        semantic={"cast","scene","identities","camera","radio","speaker","silence","spoken line","lighting transition","display","actor continuity","look target","grip"}
+        issues=[]
+        for e in exc.errors(include_input=False,include_url=False)[:8]:
+            loc=".".join(str(p) if type(p) is int or p in known else "field" for p in e["loc"]) or "board"
+            reason=str(e.get("ctx",{}).get("error",""))
+            issues.append(loc+":"+e["type"]+(":"+reason if reason in semantic else ""))
+        issues=tuple(issues)
         raise AIError("invalid_storyboard",True,issues=issues) from None
     except (ValueError,TypeError,RecursionError):
         raise AIError("invalid_storyboard",True) from None
+
+def effective_models(provider,models):
+    selected=tuple(m for m in models if m in MODELS.get(provider,()))
+    if provider=="openrouter" and selected:
+        current=tuple(m for m in selected if m not in OPENROUTER_LEGACY)
+        return current or OPENROUTER_CURRENT
+    return selected
 
 def guard_model(provider,model):
     if model not in MODELS.get(provider,()):raise AIError("model_not_reviewed")
@@ -105,7 +126,11 @@ def payload(provider,model,messages,contract=VERSION):
     if contract in (CINEMA,IDEA,SERIES):
         data["response_format"]={"type":"json_object"}
         data["max_completion_tokens"]=8192
+    if provider=="groq" and contract in (CINEMA,IDEA,SERIES):
+        # Keep reasoning from exhausting the bounded JSON output.
+        data["reasoning_effort"]="low"
     if provider=="openrouter":
+        data["max_tokens"]=data.pop("max_completion_tokens")
         data["provider"]={"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":0,"completion":0,"request":0}}
     return data
 
@@ -226,7 +251,7 @@ class Store:
         grades={(a,b):float(c) for a,b,c in ratings}
         signals={(a,b):(float(c),float(d or 35000)) for a,b,c,d in health}
         capacity={p:(limit-used)/limit for p,models,used,limit in rows}
-        return sorted([(p,m) for p,models,used,limit in rows if used<limit for m in models if m in MODELS.get(p,())],
+        return sorted([(p,m) for p,models,used,limit in rows if used<limit for m in effective_models(p,models)],
                       key=lambda x:(-grades.get(x,3),-signals.get(x,(.5,35000))[0],-capacity[x[0]],signals.get(x,(.5,35000))[1],x[0],x[1]))
     def reserve(self,p,m,stage):
         guard_model(p,m)
@@ -234,7 +259,7 @@ class Store:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(str(self.account_id),))
             row=db.execute("SELECT secret,models,enabled,free_attested,trial_until,rpm,rpd,blocked_until FROM byok_provider_config WHERE provider=%s FOR UPDATE",(p,)).fetchone()
             now=datetime.now(timezone.utc)
-            if not row or m not in row[1] or not row[2] or not row[3]:raise AIError("provider_disabled")
+            if not row or m not in effective_models(p,row[1]) or not row[2] or not row[3]:raise AIError("provider_disabled")
             if p=="cerebras" and (not row[4] or row[4]<=now):raise AIError("trial_expired")
             if row[7] and row[7]>now:raise AIError("circuit_open")
             minute,day=db.execute("SELECT count(*) FILTER(WHERE created_at>now()-interval '1 minute'),count(*) FROM byok_calls WHERE provider=%s AND created_at>now()-interval '1 day'",(p,)).fetchone()
@@ -336,6 +361,8 @@ class Orchestrator:
         candidates=self.store.candidates()
         if req.target!='auto':candidates=[(p,m) for p,m in candidates if p==req.target]
         if not candidates:raise AIError('selected_model_unavailable')
+        if req.operation in ("episode","scene"):
+            candidates=sorted(candidates,key=lambda x:(0 if x==("groq","openai/gpt-oss-120b") else 1))
         attempt_limit = 2 if req.target != "auto" else 3
         last = None
         blocked = set()
@@ -407,6 +434,8 @@ class Orchestrator:
                 # One repair before switching provider; still within existing quota.
                 pending.insert(0,(provider,model))
                 continue
+            if last.code in ("model_unavailable","structured_output_unavailable") and req.target!="auto":
+                pending.extend(x for x in candidates if x!=(provider,model) and x not in pending)
             if last.code in (
                 "auth_failed", "billing_blocked", "rate_limit", "price_not_zero",
                 "local_quota", "circuit_open", "provider_disabled", "trial_expired",

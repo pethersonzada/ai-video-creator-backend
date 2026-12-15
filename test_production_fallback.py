@@ -74,3 +74,13 @@ class ProductionFallbackTest(unittest.TestCase):
         calls=self.runner.call.call_args_list
         self.assertEqual(calls[0].args[:2],calls[1].args[:2])
         self.assertIn("camera:reference",calls[1].args[3][-1]["content"])
+
+    def test_reviewed_free_replacements_are_scoped_to_attested_configuration(self):
+        from ai_multi import effective_models,OPENROUTER_LEGACY,OPENROUTER_CURRENT,free_catalog,CINEMA,payload
+        self.assertEqual(effective_models("openrouter",OPENROUTER_LEGACY),OPENROUTER_CURRENT)
+        self.assertEqual(effective_models("openrouter",[]),())
+        self.assertEqual(effective_models("openrouter",[OPENROUTER_CURRENT[1]]),(OPENROUTER_CURRENT[1],))
+        m=OPENROUTER_CURRENT[0]
+        free_catalog({"id":m,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["response_format"]},m,CINEMA)
+        self.assertEqual(payload("openrouter",m,[],CINEMA)["provider"]["max_price"]["completion"],0)
+        with self.assertRaises(AIError):free_catalog({"id":m,"pricing":{"prompt":"0","completion":"0.0001"},"supported_parameters":["response_format"]},m,CINEMA)

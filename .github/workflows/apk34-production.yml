@@ -7,6 +7,7 @@ permissions:
   contents: read
 jobs:
   candidate:
+    if: github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
@@ -34,6 +35,19 @@ jobs:
           export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
           mkdir -p evidence
           /tmp/avc/bin/python -m unittest -v test_production test_production_fallback test_cinema_direction test_trial_preservation test_apk34_queue 2>&1 | tee evidence/tests.txt
+      - name: Record current public OpenRouter catalog (no key or inference)
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request,pathlib
+          ids=("openai/gpt-oss-20b:free","openai/gpt-oss-120b:free","meta/muse-ember-1.1:free","nvidia/nemotron-3.5-super-vl:free")
+          try:
+              with urllib.request.urlopen("https://openrouter.ai/api/v1/models",timeout=15) as res:
+                  rows={x["id"]:x for x in json.load(res)["data"]}
+              result={id:{"listed":id in rows,"pricing":rows.get(id,{}).get("pricing"),"supported_parameters":rows.get(id,{}).get("supported_parameters")} for id in ids}
+          except Exception as exc:result={"unavailable":type(exc).__name__}
+          pathlib.Path("evidence/openrouter-catalog.json").write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          PY
       - name: Exact deployable source archive (no deployment)
         run: |
           bash deploy/build-cinema-candidate.sh evidence

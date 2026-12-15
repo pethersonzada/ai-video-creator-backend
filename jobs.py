@@ -93,6 +93,9 @@ class Queue:
             if not old:return None
             current=snapshot(old[:-1])
             if old[-1]==resume_key:return current
+            successor=uuid.uuid5(uuid.NAMESPACE_URL,"avc-regenerate:"+str(job_id))
+            if db.execute("SELECT 1 FROM video_jobs WHERE account_id=%s AND idempotency_key=%s",(account_id,successor)).fetchone():
+                raise AIError("job_not_resumable")
             retryable={"provider_timeout","network","upstream","upstream_deadline","incomplete_output","invalid_provider_response","production_contract_invalid","invalid_storyboard","job_deadline","queue_deadline"}
             if current["status"]!="interrupted" and not (current["status"]=="failed" and current["errorCode"] in retryable):
                 raise AIError("job_not_resumable")
@@ -107,13 +110,23 @@ class Queue:
         # A new bounded attempt is a new job, not a destructive reset.
         # The source-derived key guarantees that retries/concurrent taps return
         # the same successor, even if the client loses the response.
+        key=uuid.uuid5(uuid.NAMESPACE_URL,"avc-regenerate:"+str(job_id))
         with self.connect() as db:
-            old=db.execute("SELECT provider,model,request,status FROM video_jobs WHERE account_id=%s AND id=%s",(account_id,job_id)).fetchone()
-        if old is None:return None
-        provider,model,request,status=old
-        if provider!='multi' or not isinstance(request.get("production"),dict) or status not in ("failed","interrupted","cancelled"):
-            raise AIError("job_not_regenerable")
-        return self.create(account_id,provider,model,request,uuid.uuid5(uuid.NAMESPACE_URL,"avc-regenerate:"+str(job_id)))
+            db.execute('SELECT pg_advisory_xact_lock(4210883)')
+            old=db.execute("SELECT provider,model,request,status FROM video_jobs WHERE account_id=%s AND id=%s FOR UPDATE",(account_id,job_id)).fetchone()
+            if old is None:return None
+            existing=db.execute("SELECT "+FIELDS+" FROM video_jobs WHERE account_id=%s AND idempotency_key=%s",(account_id,key)).fetchone()
+            if existing:return snapshot(existing)
+            provider,model,request,status=old
+            if provider!='multi' or not isinstance(request.get("production"),dict) or status not in ("failed","interrupted","cancelled"):
+                raise AIError("job_not_regenerable")
+            self.check_capacity(db,account_id)
+            if db.execute("SELECT count(*) FROM video_jobs WHERE account_id=%s AND created_at>now()-interval '1 day'",(account_id,)).fetchone()[0]>=30:raise AIError('account_job_limit')
+            fingerprint=hashlib.sha256(json.dumps([provider,model,request],sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+            row=db.execute("INSERT INTO video_jobs(id,account_id,provider,model,request,status,idempotency_key,request_fingerprint) VALUES(%s,%s,%s,%s,%s,'queued',%s,%s) RETURNING "+FIELDS,
+                (uuid.uuid4(),account_id,provider,model,Jsonb(request),key,fingerprint)).fetchone()
+        self.wake.set()
+        return snapshot(row)
 
     def expire(self):
         # A separate watchdog also covers unexpected blocked worker calls.

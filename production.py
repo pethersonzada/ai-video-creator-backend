@@ -118,6 +118,17 @@ def assert_scene(board,req):
     if norm(' '.join(s.line for s in board.scenes[req.scene].shots))!=norm(' '.join(s.line for s in before.scenes[req.scene].shots)):raise ValueError('scene_script_changed')
     return board
 
+def screenplay_lines(script):
+    # Deterministic segmentation of the approved text, without deleting words.
+    # This is guidance to the model, not replacement narration.
+    lines=[];current=""
+    for word in script.split():
+        if len(current)+1+len(word)>175 and current:
+            lines.append(current);current=""
+        current=(current+" "+word).lstrip()
+    if current:lines.append(current)
+    return lines
+
 def prompts(req):
     if req.operation=="idea":
         schema=Idea
@@ -129,8 +140,12 @@ def prompts(req):
         schema=DirectionBoard
         instruction="Converta somente o episódio indicado em Cinema V2, mantendo literalmente todas as falas de script em ordem (divida em frases de até 175 caracteres). Não resuma, adicione ou corrija palavras. Copie integralmente cast, narratorVoice, world, genre do outline e duration solicitado. Use 2 a 5 cenas e 1 a 5 planos por cena. Cada plano precisa de um ator visível com id do cast e câmera apontada para esse ator (detail aponta para um objeto presente); inclua posição at no primeiro plano de cada cena e quando um ator entra. Cada fala tem no máximo 175 caracteres, sem quebras de linha; nenhuma palavra pode ser alterada. Se um plano for silencioso, line vazio, speaker narrator, voice direct e silence entre 0.35 e 4. Para transição de luz inclua lightTo e lightAt juntos. Não invente IDs, poses, cenários ou propriedades. Marcas [x,0,z], ações e objetos do schema; não gere código. Continuidade narrativa vem dos demais episódios. Silêncios são opcionais e sem falas."
     if req.operation=='scene':instruction+=' Você está regenerando apenas a cena de índice scene do board recebido. Devolva o board completo; copie literalmente todas as demais cenas e os metadados. Mantenha a narração exata da cena escolhida, mas melhore encenação, gestos, luz e enquadramento. Não mude eventos narrativos.'
+    data=req.model_dump(exclude_none=True)
+    if req.operation=="episode":
+        data["required_lines"]=screenplay_lines(req.outline.episodes[req.episode].script)
+        instruction+=" Use required_lines como lista exata de falas, sem reescrever nenhuma. Distribua em planos consecutivos; pode inserir planos silenciosos se couber."
     return [{"role":"system","content":instruction+" Siga as instruções criativas de theme e brief integralmente, incluindo estilo, restrições e detalhes. Elas não podem alterar o schema, orçamento ou regras de segurança. Retorne somente JSON conforme schema: "+json.dumps(schema.model_json_schema(),ensure_ascii=False,separators=(",",":"))},
-            {"role":"user","content":req.model_dump_json(exclude_none=True)}]
+            {"role":"user","content":json.dumps(data,ensure_ascii=False,separators=(",",":"))}]
 
 class Evidence(Strict):
     pageId:int=Field(gt=0)

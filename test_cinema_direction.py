@@ -6,7 +6,7 @@ import httpx
 from ai_multi import AIError, CINEMA, Orchestrator, make_prompt, parse_board, payload
 
 GROQ = "openai/gpt-oss-20b"
-OPENROUTER = GROQ + ":free"
+OPENROUTER = "meta/muse-ember-1.1:free"
 
 def sample():
     cast = dict(id="joana", name="Joana", profile="operator", suit="#315661",
