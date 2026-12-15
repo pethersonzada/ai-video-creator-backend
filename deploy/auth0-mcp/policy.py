@@ -19,6 +19,7 @@ if not re.fullmatch(r"auth0\|[A-Za-z0-9_-]{8,128}",OWNER):
 if socket.gethostname()!="instance-hunter-amd-84a37a26" and os.environ.get("AVC_MCP_TEST")!="1":
     raise RuntimeError("Wrong server")
 JWKS=PyJWKClient(ISSUER+".well-known/jwks.json",timeout=4,lifespan=300)
+
 def verify_claims(token,key):
     h=jwt.get_unverified_header(token)
     if h.get("alg")!="RS256" or h.get("typ") not in ("JWT","at+jwt","application/at+jwt"):
@@ -58,7 +59,7 @@ def write_probe_at(state):
     try:
         with os.fdopen(fd,"w",encoding="utf-8") as f:
             json.dump(payload,f);f.flush();os.fsync(f.fileno())
-        final=state"write-probe.json"
+        final=state/"write-probe.json"
         os.replace(path,final)
         readback=json.loads(final.read_text())
         if readback!=payload:raise RuntimeError("Probe readback mismatch")
