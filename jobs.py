@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 import uuid
 from psycopg.types.json import Jsonb
 from providers import ACTIVE, Cancelled, InvalidStoryboard
@@ -15,7 +16,7 @@ def snapshot(row):
 
 # Return only user-owned production fields needed to reopen direction editing.
 # Never expose stored provider configuration, transport headers or arbitrary request data.
-TITLE = "COALESCE(NULLIF(result->'production'->>'title',''),NULLIF(request->'production'->>'theme',''),NULLIF(result->>'title',''))"
+TITLE = "COALESCE(NULLIF(result->'production'->>'title',''),NULLIF(left(request->'production'->>'theme',90),''),NULLIF(result->>'title',''))"
 def direction_context(request):
     raw = request.get("production") if isinstance(request,dict) else None
     if not isinstance(raw,dict) or raw.get("operation") not in ("episode","scene"):
@@ -37,6 +38,7 @@ class Queue:
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.thread = None
+        self.watchdog = None
 
     def start(self):
         # A crash cannot be mistaken for success; no automatic replay of paid/network inference.
@@ -44,12 +46,16 @@ class Queue:
             db.execute("UPDATE video_jobs SET status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'interrupted' END,error_code=CASE WHEN status='cancel_requested' THEN NULL ELSE 'restart' END,updated_at=now() WHERE status IN ('running','cancel_requested')")
         self.thread = threading.Thread(target=self.loop, name="storyboard-queue", daemon=True)
         self.thread.start()
+        self.watchdog = threading.Thread(target=self.watch, name="storyboard-deadlines", daemon=True)
+        self.watchdog.start()
 
     def close(self):
         self.stop.set()
         self.wake.set()
         if self.thread:
             self.thread.join(timeout=5)
+        if self.watchdog:
+            self.watchdog.join(timeout=5)
 
     def create(self, account_id, provider, model, request, idempotency_key=None, original_request=None):
         if provider not in self.providers and not (provider=='multi' and self.multi_factory):
@@ -87,7 +93,7 @@ class Queue:
             if not old:return None
             current=snapshot(old[:-1])
             if old[-1]==resume_key:return current
-            retryable={"provider_timeout","network","upstream","upstream_deadline","incomplete_output","invalid_provider_response","production_contract_invalid","invalid_storyboard"}
+            retryable={"provider_timeout","network","upstream","upstream_deadline","incomplete_output","invalid_provider_response","production_contract_invalid","invalid_storyboard","job_deadline","queue_deadline"}
             if current["status"]!="interrupted" and not (current["status"]=="failed" and current["errorCode"] in retryable):
                 raise AIError("job_not_resumable")
             if current["attempt"]>=2 or old[-1] is not None:raise AIError("resume_limit")
@@ -96,6 +102,35 @@ class Queue:
                            (resume_key,account_id,job_id)).fetchone()
         self.wake.set()
         return snapshot(row)
+
+    def regenerate(self,account_id,job_id):
+        # A new bounded attempt is a new job, not a destructive reset.
+        # The source-derived key guarantees that retries/concurrent taps return
+        # the same successor, even if the client loses the response.
+        with self.connect() as db:
+            old=db.execute("SELECT provider,model,request,status FROM video_jobs WHERE account_id=%s AND id=%s",(account_id,job_id)).fetchone()
+        if old is None:return None
+        provider,model,request,status=old
+        if provider!='multi' or not isinstance(request.get("production"),dict) or status not in ("failed","interrupted","cancelled"):
+            raise AIError("job_not_regenerable")
+        return self.create(account_id,provider,model,request,uuid.uuid5(uuid.NAMESPACE_URL,"avc-regenerate:"+str(job_id)))
+
+    def expire(self):
+        # A separate watchdog also covers unexpected blocked worker calls.
+        # Never change completed jobs or replay requests automatically.
+        with self.connect() as db:
+            db.execute("""UPDATE video_jobs SET
+                status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE 'failed' END,
+                error_code=CASE WHEN status='cancel_requested' THEN NULL WHEN status='queued' THEN 'queue_deadline' ELSE 'job_deadline' END,
+                result=NULL::jsonb,updated_at=now()
+                WHERE (status IN ('running','cancel_requested') AND updated_at<now()-interval '6 minutes')
+                   OR (status='queued' AND updated_at<now()-interval '30 minutes')""")
+
+    def watch(self):
+        while not self.stop.is_set():
+            try:self.expire()
+            except Exception:log.warning("queue_deadline_check_unavailable")
+            self.stop.wait(15)
 
     def events(self,account_id,after):
         with self.tenant(account_id) as db:
@@ -133,12 +168,12 @@ class Queue:
         self.wake.set()
         return snapshot(row) if row else None
 
-    def cancelled(self, job_id):
+    def cancelled(self, job_id, attempt=None):
         if self.stop.is_set():
             return True
         with self.connect() as db:
-            row = db.execute("SELECT status FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
-        return row is None or row[0] != "running"
+            row = db.execute("SELECT status,attempt FROM video_jobs WHERE id=%s",(job_id,)).fetchone()
+        return row is None or row[0] != "running" or (attempt is not None and row[1]!=attempt)
 
     def claim(self):
         with self.connect() as db:
@@ -153,46 +188,55 @@ class Queue:
                 )
                 UPDATE video_jobs j SET status='running',attempt=j.attempt+1,updated_at=now()
                 FROM candidate WHERE j.id=candidate.id
-                RETURNING j.id,j.provider,j.request,j.account_id
+                RETURNING j.id,j.provider,j.request,j.account_id,j.attempt
             """).fetchone()
 
-    def finish(self, job_id, status, result=None, error=None):
+    def finish(self, job_id, status, result=None, error=None, attempt=None):
         with self.connect() as db:
             db.execute("""
                 UPDATE video_jobs SET
                   status=CASE WHEN status='cancel_requested' THEN 'cancelled' ELSE %s END,
-                  result=CASE WHEN status='cancel_requested' THEN NULL ELSE %s END,
+                  result=CASE WHEN status='cancel_requested' THEN NULL::jsonb ELSE %s::jsonb END,
                   error_code=CASE WHEN status='cancel_requested' THEN NULL ELSE %s END,
                   updated_at=now() WHERE id=%s AND status IN ('running','cancel_requested')
-            """,(status,Jsonb(result) if result is not None else None,error,job_id))
+                    AND (%s::integer IS NULL OR attempt=%s::integer)
+            """,(status,Jsonb(result) if result is not None else None,error,job_id,attempt,attempt))
 
     def run_one(self):
         row = self.claim()
         if row is None:
             return False
-        job_id,provider,request,account_id = row
-        adapter = self.multi_factory(account_id) if provider=='multi' and self.multi_factory else self.providers.get(provider)
-        if adapter is None:
-            self.finish(job_id,"failed",error="provider_disabled")
-            return True
+        job_id,provider,request,account_id,attempt = row
+        deadline=time.monotonic()+330
+        def expired():
+            return time.monotonic()>=deadline
+        def cancelled():
+            return expired() or self.cancelled(job_id,attempt)
+        def finish(status,result=None,error=None):
+            self.finish(job_id,status,result,error,attempt=attempt)
         try:
-            result = adapter.generate(request,lambda: self.cancelled(job_id))
-            if self.cancelled(job_id):
+            adapter = self.multi_factory(account_id) if provider=='multi' and self.multi_factory else self.providers.get(provider)
+            if adapter is None:
+                finish("failed",error="provider_disabled")
+                return True
+            result = adapter.generate(request,cancelled)
+            if cancelled():
                 raise Cancelled()
-            self.finish(job_id,"succeeded",result)
+            finish("succeeded",result)
         except Cancelled:
-            self.finish(job_id,"interrupted" if self.stop.is_set() else "cancelled")
+            if expired():finish("failed",error="job_deadline")
+            else:finish("interrupted" if self.stop.is_set() else "cancelled")
         except AIError as e:
             stage=(request.get("production") or {}).get("operation")
             if stage not in ("idea","outline","episode","scene"):stage="storyboard"
             log.warning("job_failed id=%s provider=%s stage=%s code=%s",job_id,provider,stage,e.code)
-            self.finish(job_id,'failed',error=e.code)
+            finish('failed',error=e.code)
         except InvalidStoryboard:
-            self.finish(job_id,"failed",error="invalid_storyboard")
+            finish("failed",error="invalid_storyboard")
         except Exception:
             # Do not emit provider response bodies, prompts or credentials.
             log.warning("job_failed id=%s provider=%s",job_id,provider)
-            self.finish(job_id,"failed",error="provider_error")
+            finish("failed",error="provider_error")
         return True
 
     def loop(self):

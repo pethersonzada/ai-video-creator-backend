@@ -62,3 +62,11 @@ class ProductionTest(unittest.TestCase):
         service=Orchestrator(Store(),httpx.MockTransport(lambda req: (_ for _ in ()).throw(AssertionError('No unexpected provider call'))))
         with patch.object(service.store,'candidates',return_value=[('groq',GROQ)]):
             with self.assertRaises(AIError):service.generate({'production':{'operation':'idea','category':'science','target':'openrouter'}},lambda:False)
+
+    def test_full_prompt_limit_and_no_truncation(self):
+        from production import prompts
+        text="  Crie com todos os detalhes.\n"+"á"*2973
+        text=text[:3000].ljust(3000,"x")
+        req=Request(operation="outline",category="suspense",theme=text)
+        self.assertEqual(json.loads(prompts(req)[1]["content"])["theme"],text)
+        with self.assertRaises(ValueError):Request(operation="outline",category="suspense",theme=text+"x")

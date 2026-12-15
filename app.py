@@ -295,7 +295,7 @@ class JobRequest(BaseModel):
     model: str | None = Field(default=None,max_length=120)
     storyboard: dict | None = None
     mode: str = Field(default="economy",max_length=16)
-    theme: str = Field(default="",max_length=90)
+    theme: str = Field(default="",max_length=3000)
     duration: int = Field(default=75,ge=45,le=90)
     target: str | None = Field(default=None,max_length=40)
     contract: Literal["directed-beats-v1","cinema-v2"] = "directed-beats-v1"
@@ -306,7 +306,7 @@ def providers(user=Depends(account)):
     return catalog()
 
 def queue_error(e):
-    return HTTPException(409 if e.code in ("idempotency_conflict","job_not_resumable","resume_limit") else 429,e.code)
+    return HTTPException(409 if e.code in ("idempotency_conflict","job_not_resumable","resume_limit","job_not_regenerable") else 429,e.code)
 
 @app.post("/api/jobs",status_code=202)
 def create_job(job: JobRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):
@@ -315,7 +315,7 @@ def create_job(job: JobRequest,user=Depends(account),idempotency_key:uuid.UUID|N
         if job.mode not in ("economy","quality","auto","benchmark","test") or (job.mode not in ("benchmark","test") and len(job.theme.strip())<3):
             raise HTTPException(422,"Modo ou tema inválido.")
         if job.mode=="test" and job.model not in MODELS.get(job.target,()):raise HTTPException(422,"Modelo inválido.")
-        req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme.strip(),"duration":job.duration,"target":job.target,"model":job.model,"contract":job.contract}
+        req={"mode":job.mode,"theme":THEMES[job.benchmark] if job.mode in ("test","benchmark") else job.theme,"duration":job.duration,"target":job.target,"model":job.model,"contract":job.contract}
         try:return queue.create(user['id'],'multi',None,req,idempotency_key)
         except AIError as e:raise queue_error(e) from None
     if job.provider != "assisted":
@@ -363,6 +363,13 @@ def cancel_job(job_id: uuid.UUID,user=Depends(account)):
 @app.post("/api/jobs/{job_id}/resume",status_code=202)
 def resume_job(job_id:uuid.UUID,user=Depends(account),idempotency_key:uuid.UUID=Header()):
     try:result=queue.resume(user["id"],job_id,idempotency_key)
+    except AIError as e:raise queue_error(e) from None
+    if result is None:raise HTTPException(404,"Tarefa não encontrada.")
+    return result
+
+@app.post("/api/jobs/{job_id}/regenerate",status_code=202)
+def regenerate_job(job_id:uuid.UUID,user=Depends(account)):
+    try:result=queue.regenerate(user["id"],job_id)
     except AIError as e:raise queue_error(e) from None
     if result is None:raise HTTPException(404,"Tarefa não encontrada.")
     return result
@@ -426,7 +433,7 @@ app.include_router(device_router(account, lambda uid, ident: queue.get(uid, iden
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"projectLibrary":True,"taskRecovery":{"idempotency":True,"idempotencyLookup":True,"renderPhases":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"projectLibrary":True,"taskRecovery":{"idempotency":True,"idempotencyLookup":True,"renderPhases":True,"explicitResume":True,"regenerate":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):

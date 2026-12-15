@@ -55,8 +55,8 @@ class Rating(Strict):
     coherence: int=Field(ge=1,le=5)
     creativity: int=Field(ge=1,le=5)
 class AIError(Exception):
-    def __init__(self,code,retry=False,delay=0):
-        super().__init__(code);self.code=code;self.retry=retry;self.delay=delay
+    def __init__(self,code,retry=False,delay=0,issues=()):
+        super().__init__(code);self.code=code;self.retry=retry;self.delay=delay;self.issues=issues
 
 def parse_board(raw,contract=VERSION):
     if not isinstance(raw,str) or len(raw)>24000:raise AIError("invalid_json")
@@ -76,7 +76,11 @@ def parse_board(raw,contract=VERSION):
         if any("\n" in x.narration or "\r" in x.narration or "[" in x.narration or "]" in x.narration or not x.narration.strip() for x in b.beats):raise ValueError()
         if len({x.narration.casefold().strip() for x in b.beats})!=len(b.beats):raise ValueError()
         return b.model_dump()
-    except (ValueError,TypeError,RecursionError,ValidationError):
+    except ValidationError as exc:
+        # Only field names and error types; never include user/provider text.
+        issues=tuple(".".join(str(p) for p in e["loc"])+":"+e["type"] for e in exc.errors(include_input=False,include_context=False,include_url=False)[:8])
+        raise AIError("invalid_storyboard",True,issues=issues) from None
+    except (ValueError,TypeError,RecursionError):
         raise AIError("invalid_storyboard",True) from None
 
 def guard_model(provider,model):
@@ -249,7 +253,9 @@ class Store:
                 db.execute("UPDATE byok_provider_config SET failures=0,blocked_until=NULL WHERE provider=%s",(p,))
             elif status in ('billing_blocked','price_not_zero'):
                 db.execute("UPDATE byok_provider_config SET enabled=false,failures=failures+1 WHERE provider=%s",(p,))
-            elif status in ("rate_limit","upstream","network","provider_timeout","invalid_provider_response","upstream_deadline","incomplete_output","invalid_storyboard","invalid_json","auth_failed","price_not_zero","model_unavailable","structured_output_unavailable","billing_blocked"):
+            # Schema and model-specific failures must not disable every model
+            # under the provider. Keep them in byok_calls for ranking/diagnosis.
+            elif status in ("rate_limit","upstream","network","provider_timeout","upstream_deadline","auth_failed"):
                 delay=max(delay,900 if status in ("auth_failed","billing_blocked","price_not_zero") else 0)
                 db.execute("""UPDATE byok_provider_config SET failures=failures+1,
                     blocked_until=CASE WHEN %s>0 THEN now()+%s*interval '1 second'
@@ -320,6 +326,7 @@ class Orchestrator:
             raise AIError("rate_limit",False,delay)
         if code in (401,403):raise AIError("auth_failed")
         if code==402:raise AIError("billing_blocked")
+        if code==404:raise AIError("model_unavailable")
         if code>=500:raise AIError("upstream",True)
         if code!=200:raise AIError("request_rejected")
     def generate_production(self, request, cancelled):
@@ -346,7 +353,9 @@ class Orchestrator:
         else:
             pending = candidates[:1]
         attempts = 0
-        payload = prompts(req)
+        messages = prompts(req)
+        repair = {}
+        substantive = None
 
         while attempts < attempt_limit and (pending or retry):
             if cancelled():
@@ -363,7 +372,9 @@ class Orchestrator:
                 continue
             attempts += 1
             try:
-                data, _ = self.call(provider, model, "production-" + req.operation, payload, cancelled, False, contract)
+                hint=repair.get((provider,model))
+                attempt_messages=messages if not hint else [*messages,{"role":"user","content":"A resposta anterior violou o contrato. Gere novamente o JSON completo, sem alterar o roteiro. Corrija: "+hint}]
+                data, _ = self.call(provider, model, "production-" + req.operation, attempt_messages, cancelled, False, contract)
                 if req.operation == "outline":
                     assert_outline(Outline.model_validate(data), req)
                 if req.operation == "episode":
@@ -383,10 +394,19 @@ class Orchestrator:
                 }
             except AIError as exc:
                 last = exc
-            except (ValueError, ValidationError):
-                last = AIError("production_contract_invalid", True)
+            except (ValueError, ValidationError) as exc:
+                reason=str(exc) if type(exc) is ValueError and str(exc) in ("canonical_continuity","episode_script_changed","source_script_changed","production_options","world","other_scenes_changed","episode_metadata_changed","scene_script_changed") else "contract"
+                last = AIError("production_contract_invalid", True, issues=(reason,))
             if cancelled():
                 raise Cancelled()
+            if last.code not in ("circuit_open","local_quota","provider_disabled","model_unavailable","structured_output_unavailable","trial_expired"):
+                substantive=last
+            if last.code in ("invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json") and (provider,model) not in retried:
+                retried.add((provider,model))
+                repair[(provider,model)]=", ".join(last.issues)[:1000] or last.code
+                # One repair before switching provider; still within existing quota.
+                pending.insert(0,(provider,model))
+                continue
             if last.code in (
                 "auth_failed", "billing_blocked", "rate_limit", "price_not_zero",
                 "local_quota", "circuit_open", "provider_disabled", "trial_expired",
@@ -396,7 +416,7 @@ class Orchestrator:
             elif last.retry and (provider, model) not in retried:
                 retried.add((provider, model))
                 retry.append((provider, model))
-        raise last or AIError("selected_model_unavailable")
+        raise substantive or last or AIError("selected_model_unavailable")
 
     def generate(self,request,cancelled):
         if "production" in request:return self.generate_production(request,cancelled)

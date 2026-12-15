@@ -67,3 +67,10 @@ class ProductionFallbackTest(unittest.TestCase):
         with self.assertRaisesRegex(AIError, "provider_timeout"):
             self.generate()
         self.assertEqual(3, self.runner.call.call_count)
+
+    def test_invalid_board_repairs_before_fallback_and_preserves_cause(self):
+        self.runner.call.side_effect=[AIError("invalid_storyboard",True,issues=("scenes.0.shots.0.camera:reference",)),AIError("production_contract_invalid",True),AIError("model_unavailable")]
+        with self.assertRaisesRegex(AIError,"production_contract_invalid"):self.generate()
+        calls=self.runner.call.call_args_list
+        self.assertEqual(calls[0].args[:2],calls[1].args[:2])
+        self.assertIn("camera:reference",calls[1].args[3][-1]["content"])
