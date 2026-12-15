@@ -75,6 +75,11 @@ class ProductionFallbackTest(unittest.TestCase):
         self.assertEqual(calls[0].args[:2],calls[1].args[:2])
         self.assertIn("camera:reference",calls[1].args[3][-1]["content"])
 
+    def test_rate_limit_after_validation_failure_does_not_hide_cause(self):
+        self.runner.call.side_effect=[AIError("invalid_storyboard",True,issues=("props.id:literal_error",)),AIError("invalid_storyboard",True),AIError("rate_limit")]
+        with self.assertRaisesRegex(AIError,"invalid_storyboard"):self.generate()
+        self.assertEqual(3,self.runner.call.call_count)
+
     def test_reviewed_free_replacements_are_scoped_to_attested_configuration(self):
         from ai_multi import effective_models,OPENROUTER_LEGACY,OPENROUTER_CURRENT,free_catalog,CINEMA,payload
         self.assertEqual(effective_models("openrouter",OPENROUTER_LEGACY),OPENROUTER_CURRENT)

@@ -123,6 +123,40 @@ def free_catalog(row,model,contract=VERSION):
     accepts_json="structured_outputs" in parameters or (contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION) and "response_format" in parameters)
     if not accepts_json:raise AIError("structured_output_unavailable")
 
+def strict_episode_schema(messages):
+    """Groq strict subset: closed objects, all fields required, nullable unions.
+    The full Pydantic contract still validates bounds and cross-field rules."""
+    raw=EpisodeDirection.model_json_schema()
+    defs=raw.get("$defs",{})
+    def convert(node):
+        if "$ref" in node:
+            return convert(defs[node["$ref"].split("/")[-1]])
+        if "anyOf" in node:
+            return {"anyOf":[convert(x) for x in node["anyOf"]]}
+        if node.get("type")=="object":
+            props={k:convert(v) for k,v in node["properties"].items()}
+            return {"type":"object","properties":props,"required":list(props),"additionalProperties":False}
+        if node.get("type")=="array":
+            return {"type":"array","items":convert(node["items"])}
+        out={"type":node["type"]}
+        if "enum" in node:out["enum"]=node["enum"]
+        return out
+    schema=convert(raw)
+    # Pin actual cast and screenplay indices when the canonical prompt is present.
+    for msg in messages:
+        if msg.get("role")!="user":continue
+        try:
+            context=json.loads(msg["content"])
+            cast_count=len(context["cast"]);line_count=len(context["lines"])
+            if not 1<=cast_count<=4 or not 1<=line_count<=25:continue
+        except (ValueError,TypeError,KeyError):continue
+        shot=schema["properties"]["scenes"]["items"]["properties"]["shots"]["items"]["properties"]
+        shot["lineIndex"]["enum"]=list(range(-1,line_count))
+        shot["speakerIndex"]["enum"]=list(range(-1,cast_count))
+        shot["actors"]["items"]["properties"]["index"]["enum"]=list(range(cast_count))
+        break
+    return schema
+
 def payload(provider,model,messages,contract=VERSION):
     guard_model(provider,model)
     # Strict response schema is supported by the reviewed GPT-OSS candidates; reject unsupported endpoints.
@@ -134,6 +168,11 @@ def payload(provider,model,messages,contract=VERSION):
     if provider=="groq" and contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION):
         # Keep reasoning from exhausting the bounded JSON output.
         data["reasoning_effort"]="low"
+    if provider=="groq" and contract==EPISODE_DIRECTION:
+        schema=strict_episode_schema(messages)
+        data["response_format"]={"type":"json_schema","json_schema":{"name":"episode_direction","strict":True,"schema":schema}}
+        # Explicitly require null for optional nullable values; JSON mode previously allowed invented props.
+        data["messages"]=[{"role":"system","content":"Modo estrito: preencha todas as chaves do schema da API. Use null nos campos opcionais anuláveis; listas vazias quando não houver objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha apenas objetos existentes. Preserve a ordem dos índices de fala."},*messages]
     if provider=="openrouter":
         data["max_tokens"]=data.pop("max_completion_tokens")
         data["provider"]={"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":0,"completion":0,"request":0}}
@@ -439,7 +478,8 @@ class Orchestrator:
                 raise Cancelled()
             log.warning("production_attempt_failed provider=%s model=%s stage=%s code=%s issues=%s",provider,model,req.operation,last.code,",".join(last.issues)[:1000])
             if last.code not in ("circuit_open","local_quota","provider_disabled","model_unavailable","structured_output_unavailable","trial_expired"):
-                substantive=last
+                if not (last.code=="rate_limit" and substantive and substantive.code in ("invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json")):
+                    substantive=last
             if last.code in ("invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json") and (provider,model) not in retried:
                 retried.add((provider,model))
                 repair[(provider,model)]=", ".join(last.issues)[:1000] or last.code

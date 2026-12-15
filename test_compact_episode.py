@@ -55,8 +55,39 @@ class CompactEpisodeTest(unittest.TestCase):
         self.assertEqual(result["budget_usd"],0)
         board=DirectionBoard.model_validate(result["production"])
         assert_episode(board,req.outline,0,45)
-        self.assertEqual(seen[0]["response_format"]["type"],"json_object")
-        self.assertIn("lineIndex",seen[0]["messages"][0]["content"])
+        self.assertEqual(seen[0]["response_format"]["type"],"json_schema")
+        self.assertTrue(seen[0]["response_format"]["json_schema"]["strict"])
+        self.assertIn("lineIndex",seen[0]["messages"][1]["content"])
+
+    def test_groq_strict_schema_closes_every_object_and_pins_prop_ids(self):
+        req=request()
+        data=payload("groq",GROQ,compact_episode_prompts(req),EPISODE_DIRECTION)
+        schema=data["response_format"]["json_schema"]["schema"]
+        def check(s):
+            if s.get("type")=="object":
+                self.assertFalse(s["additionalProperties"])
+                self.assertEqual(set(s["required"]),set(s["properties"]))
+                for item in s["properties"].values():check(item)
+            elif s.get("type")=="array":check(s["items"])
+            elif "anyOf" in s:
+                for item in s["anyOf"]:check(item)
+        check(schema)
+        shot=schema["properties"]["scenes"]["items"]["properties"]["shots"]["items"]["properties"]
+        ids=shot["props"]["items"]["properties"]["id"]["enum"]
+        self.assertIn("roomdoor",ids)
+        self.assertIn("phone",ids)
+        self.assertNotIn("door",ids)
+        self.assertEqual(shot["lineIndex"]["enum"],[-1,0,1])
+        self.assertEqual(shot["actors"]["items"]["properties"]["index"]["enum"],[0])
+        self.assertIn({"type":"null"},shot["focusProp"]["anyOf"])
+        bad=plan();bad["scenes"][1]["shots"][0]["props"][0]["id"]="door"
+        with self.assertRaises(AIError) as exc:parse_board(json.dumps(bad),EPISODE_DIRECTION)
+        self.assertIn("scenes.1.shots.0.props.0.id:literal_error",exc.exception.issues)
+        # Fallback remains zero-price JSON mode and still validates the same contract.
+        from ai_multi import OPENROUTER_CURRENT
+        fallback=payload("openrouter",OPENROUTER_CURRENT[0],compact_episode_prompts(req),EPISODE_DIRECTION)
+        self.assertEqual(fallback["response_format"]["type"],"json_object")
+        self.assertEqual(fallback["provider"]["max_price"],{"prompt":0,"completion":0,"request":0})
 
     def test_prompt_anchors_short_and_long_scripts(self):
         req=request()
