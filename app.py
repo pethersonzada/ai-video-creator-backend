@@ -423,6 +423,14 @@ def live_session(uid, session):
         return bool(db.execute("SELECT 1 FROM account_sessions WHERE account_id=%s AND token_hash=%s AND expires_at>now()", (uid,session)).fetchone())
 app.include_router(device_router(account, lambda uid, ident: queue.get(uid, ident) if queue else None, live_session))
 
+@app.get("/api/remote-owner/readiness")
+def remote_owner_readiness():
+    # No credentials, account IDs, or infrastructure addresses in this public check.
+    # Only the operator may enable the isolated Android candidate.
+    if os.environ.get("AVC_REMOTE_OWNER_ENABLED")!="1" or not os.environ.get("AVC_REMOTE_ACCOUNT"):
+        raise HTTPException(503,"remote_owner_disabled")
+    return {"contract":"avc-remote-owner-v1","enabled":True}
+
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
