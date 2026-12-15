@@ -9,7 +9,7 @@ def value(s):
     return s[1:-1] if len(s)>1 and s[0]==s[-1] and s[0] in "\"'" else s
 
 def find_block(text):
-    tokens=[(value(m.group()),m.start(),m.end()) for m in TOKEN.finditer(text) if not m.group().startswith("#")]
+    tokens=[(m.group(),m.start(),m.end()) for m in TOKEN.finditer(text) if not m.group().startswith("#")]
     matches=[]
     for i in range(len(tokens)-1):
         if tokens[i][0]!="server" or tokens[i+1][0]!="{":continue
@@ -24,7 +24,7 @@ def find_block(text):
                 if depth==1:words=[]
             elif depth==1:
                 if token==";":directives.append(words);words=[]
-                else:words.append(token)
+                else:words.append(value(token))
             j+=1
         if depth:raise ValueError("unbalanced nginx block")
         has_name=any(d and d[0]=="server_name" and HOST in d[1:] for d in directives)

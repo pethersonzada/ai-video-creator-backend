@@ -12,6 +12,9 @@ class Vhost(unittest.TestCase):
     def test_conflict(self):
         with self.assertRaises(ValueError):
             find_block("server { listen 443 ssl; server_name "+HOST+"; location = /infra/mcp { return 200; } }")
+    def test_quoted_brace_does_not_hide_conflict(self):
+        s='server { listen 443 ssl; server_name '+HOST+'; location / { return 200 "}"; } location = /infra/mcp { return 200; } }'
+        with self.assertRaises(ValueError):find_block(s)
     def test_comment_and_ipv6(self):
         s="# server { listen 443 ssl; server_name "+HOST+"; }\nserver { listen [::]:443 ssl; server_name "+HOST+"; location / { return 200 \"}\"; } }"
         self.assertEqual(len(find_block(s)),1)

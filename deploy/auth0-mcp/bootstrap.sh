@@ -86,7 +86,7 @@ printf '%s\n' "$site" > /var/backups/avc-auth0-mcp/site.path
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$service"
 install -d -m 0755 "$dest"
 install -d -m 0700 "$conf"
-for f in server.py test_server.py requirements.txt patch_nginx.py test_nginx.py;do install -m 0644 "$src/$f" "$dest/$f";done
+for f in server.py policy.py test_policy.py test_server.py requirements.txt patch_nginx.py test_nginx.py;do install -m 0644 "$src/$f" "$dest/$f";done
 install -m 0644 "$src/nginx-mcp.conf" "$conf/nginx-mcp.conf"
 printf 'AVC_AUTH0_CLIENT_ID=%s\nAVC_AUTH0_OWNER_SUB=%s\n' "$client" "$owner" > "$conf/environment"
 chmod 0600 "$conf/environment"
@@ -95,6 +95,7 @@ runuser -u "$service" -- python3 -m venv "$dest/venv"
 runuser -u "$service" -- "$dest/venv/bin/pip" --isolated install --no-cache-dir --only-binary=:all: -r "$dest/requirements.txt"
 chown -R root:root "$dest/venv"
 chmod -R go-w "$dest/venv"
+runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_policy.py"
 runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_server.py"
 runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_nginx.py"
 install -m 0644 "$src/avc-auth0-mcp.service" /etc/systemd/system/avc-auth0-mcp.service
