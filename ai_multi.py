@@ -172,7 +172,11 @@ def payload(provider,model,messages,contract=VERSION):
         schema=strict_episode_schema(messages)
         data["response_format"]={"type":"json_schema","json_schema":{"name":"episode_direction","strict":True,"schema":schema}}
         # Explicitly require null for optional nullable values; JSON mode previously allowed invented props.
-        data["messages"]=[{"role":"system","content":"Modo estrito: preencha todas as chaves do schema da API. Use null nos campos opcionais anuláveis; listas vazias quando não houver objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha apenas objetos existentes. Preserve a ordem dos índices de fala."},*messages]
+        note="\nModo estrito da API prevalece sobre a orientação de omitir campos opcionais: preencha todas as chaves. Use null nos campos anuláveis e listas vazias sem objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha somente objetos existentes. Preserve a ordem dos índices de fala."
+        if messages and messages[0]["role"]=="system":
+            data["messages"]=[{**messages[0],"content":messages[0]["content"]+note},*messages[1:]]
+        else:
+            data["messages"]=[{"role":"system","content":note},*messages]
     if provider=="openrouter":
         data["max_tokens"]=data.pop("max_completion_tokens")
         data["provider"]={"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":0,"completion":0,"request":0}}

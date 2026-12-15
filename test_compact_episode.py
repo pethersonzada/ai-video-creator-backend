@@ -57,7 +57,8 @@ class CompactEpisodeTest(unittest.TestCase):
         assert_episode(board,req.outline,0,45)
         self.assertEqual(seen[0]["response_format"]["type"],"json_schema")
         self.assertTrue(seen[0]["response_format"]["json_schema"]["strict"])
-        self.assertIn("lineIndex",seen[0]["messages"][1]["content"])
+        self.assertIn("lineIndex",seen[0]["messages"][0]["content"])
+        self.assertEqual(sum(m["role"]=="system" for m in seen[0]["messages"]),1)
 
     def test_groq_strict_schema_closes_every_object_and_pins_prop_ids(self):
         req=request()
