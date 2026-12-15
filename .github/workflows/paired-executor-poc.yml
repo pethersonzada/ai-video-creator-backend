@@ -1,0 +1,31 @@
+name: Paired executor protocol POC (isolated)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  protocol:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m venv /tmp/avc-paired
+          /tmp/avc-paired/bin/pip install --only-binary=:all: -r requirements.txt
+      - name: Focused protocol regression
+        run: |
+          mkdir -p paired-evidence
+          set -o pipefail
+          /tmp/avc-paired/bin/python -m unittest -v test_paired_executor 2>&1 | tee paired-evidence/tests.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: paired-protocol-evidence
+          path: paired-evidence/
+          retention-days: 7

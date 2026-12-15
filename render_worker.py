@@ -133,12 +133,12 @@ class Ledger:
             return self.public(db.execute("SELECT * FROM tasks WHERE account=? AND source_job=? AND profile=?",
                                           (account,source_job,profile)).fetchone())
 
-    def claim(self):
+    def claim(self, account=None):
         now = self.clock()
         with self.tx() as db:
             if db.execute("SELECT 1 FROM tasks WHERE state IN ('running','cancel_requested')").fetchone():
                 return None
-            row = db.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone() if account is None else db.execute("SELECT * FROM tasks WHERE state='queued' AND account=? ORDER BY created,id LIMIT 1",(account,)).fetchone()
             if not row:
                 return None
             db.execute("UPDATE tasks SET state='running',attempts=attempts+1,frames=0,total=0,phase='preparing',processed_frames=0,planned_frames=0,started=?,finished=NULL,updated=?,deadline=? WHERE id=?",
@@ -218,8 +218,8 @@ class Ledger:
             raise RenderError("path")
         return self.root / f"{ident}-{attempt}.mp4"
 
-    def run_one(self, adapter: Renderer):
-        job = self.claim()
+    def run_one(self, adapter: Renderer, account=None):
+        job = self.claim(account)
         if job is None:
             return None
         ident, attempt = job["id"],job["attempts"]
