@@ -1,0 +1,43 @@
+name: Compact episode direction regression
+on:
+  push:
+    branches: [fix/avc-compact-storyboard]
+    paths-ignore: ['docs/**']
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: runner
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: ai_video_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CANDIDATE_ADMIN: postgresql://runner:test-only@127.0.0.1:5432/ai_video_test?sslmode=disable
+      DATABASE_URL: postgresql://candidate_runtime:test-runtime@127.0.0.1:5432/ai_video_test?sslmode=disable
+      APP_ORIGINS: https://ai-video-creator-pearl.vercel.app https://localhost
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Relevant contract and real PostgreSQL regression tests
+        run: |
+          set -eo pipefail
+          python3 -m venv /tmp/avc
+          /tmp/avc/bin/pip install --only-binary=:all: -r requirements.txt
+          export BYOK_MASTER_KEY="$(openssl rand -base64 32)"
+          mkdir -p evidence
+          /tmp/avc/bin/python -m unittest -v test_production test_production_fallback test_cinema_direction test_trial_preservation test_apk34_queue test_compact_episode 2>&1 | tee evidence/tests.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: compact-episode-regression-evidence
+          path: evidence/
+          retention-days: 14
