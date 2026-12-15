@@ -33,6 +33,23 @@ class PairedTest(unittest.TestCase):
         self.assertEqual(self.store.get("bob",bob)["state"],"queued")
         self.headers["X-Lease"]=task["lease"]
         return alice,bob,t
+    def test_presence_requires_authenticated_contact(self):
+        self.assertFalse(self.broker.connected())
+        self.assertEqual(self.request("POST","/claim",headers={"X-Agent":self.agent}).status_code,401)
+        self.assertFalse(self.broker.connected())
+        self.assertIsNone(self.request("POST","/claim",headers=self.headers).json()["task"])
+        self.assertTrue(self.broker.connected())
+        with self.broker.lock:
+            self.broker.last_seen-=self.broker.ttl+1
+        self.assertFalse(self.broker.connected())
+    def test_remote_account_capability_scope(self):
+        from unittest.mock import patch
+        from render_api import online
+        (self.root/"worker.ready").touch()
+        with patch.dict("os.environ",{"AVC_REMOTE_ACCOUNT":"alice"}):
+            self.assertTrue(online(self.store,"alice"))
+            self.assertFalse(online(self.store,"bob"))
+            self.assertFalse(online(self.store))
     def test_authenticated_scoped_result_and_digest(self):
         self.assertEqual(self.request("POST","/claim",headers={"X-Agent":self.agent}).status_code,401)
         alice,bob,t=self.start()

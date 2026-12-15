@@ -31,16 +31,18 @@ def ledger():
     except OSError:
         raise HTTPException(503, "render_unavailable") from None
 
-def online(store):
+def online(store, account=None):
+    bound=os.environ.get("AVC_REMOTE_ACCOUNT")
+    if bound and account!=bound:return False
     try:
         age = time.time() - (store.root / "worker.ready").stat().st_mtime
         return 0 <= age <= 30
     except OSError:
         return False
 
-def available():
+def available(account=None):
     try:
-        return online(ledger())
+        return online(ledger(),account)
     except HTTPException:
         return False
 
@@ -67,7 +69,7 @@ def make_router(account, get_job):
         existing = store.for_source(uid, str(job_id), request.profile)
         if existing:
             return existing
-        if not online(store):
+        if not online(store,uid):
             raise HTTPException(503, "render_worker_offline")
         try:
             return store.submit(uid, board, request.profile, source_job=str(job_id))
@@ -102,7 +104,7 @@ def make_router(account, get_job):
         uid = str(user["id"])
         if not store.get(uid, str(ident)):
             raise HTTPException(404, "render_not_found")
-        if not online(store):
+        if not online(store,uid):
             raise HTTPException(503, "render_worker_offline")
         try:
             return store.retry(uid, str(ident))

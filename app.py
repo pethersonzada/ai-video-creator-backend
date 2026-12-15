@@ -426,7 +426,7 @@ app.include_router(device_router(account, lambda uid, ident: queue.get(uid, iden
 @app.get("/api/production/capabilities")
 def production_capabilities(user=Depends(account)):
     with production_tenant(user["id"]):pass
-    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"projectLibrary":True,"taskRecovery":{"idempotency":True,"idempotencyLookup":True,"renderPhases":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(),"render":render_available(),"deviceRender":device_render_enabled()}}
+    return {"contract":RELEASE,"maxParts":max_parts(),"targets":["auto","groq","openrouter","cerebras"],"budgetUsd":0,"projectLibrary":True,"taskRecovery":{"idempotency":True,"idempotencyLookup":True,"renderPhases":True,"explicitResume":True,"events":True,"maxAttempts":2,"checkpoint":"production-operation","remoteStages":["script","direction"],"voice":render_available(str(user["id"])),"render":render_available(str(user["id"])),"deviceRender":device_render_enabled()}}
 
 @app.post("/api/production/jobs",status_code=202)
 def production_job(req:ProductionRequest,user=Depends(account),idempotency_key:uuid.UUID|None=Header(default=None)):

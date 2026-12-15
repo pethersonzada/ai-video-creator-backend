@@ -49,6 +49,11 @@ class PairedRenderer:
         self.clock=clock
         self.lock=Condition()
         self.work=None
+        self.last_seen=None
+
+    def connected(self):
+        with self.lock:
+            return self.last_seen is not None and self.clock()-self.last_seen<self.ttl
 
     def authenticate(self,authorization):
         if not hmac.compare_digest(authorization or "", "Bearer "+self.token):
@@ -87,16 +92,20 @@ class PairedRenderer:
             identity(authorization,x_agent)
             with self.lock:
                 w=self.active()
-                if not w or w.agent not in (None,x_agent):return {"task":None}
+                if w and w.agent not in (None,x_agent):return {"task":None}
+                self.last_seen=self.clock()
+                if not w:return {"task":None}
                 w.agent=x_agent
-                w.expires=self.clock()+self.ttl
+                self.last_seen=self.clock()
+                w.expires=self.last_seen+self.ttl
                 return {"task":{"lease":w.lease,"board":w.board,"profile":w.profile}}
         @router.post("/heartbeat")
         def heartbeat(authorization:str|None=Header(default=None),x_agent:str|None=Header(default=None),x_lease:str|None=Header(default=None)):
             identity(authorization,x_agent)
             with self.lock:
                 w=self.require(x_agent,x_lease)
-                w.expires=self.clock()+self.ttl
+                self.last_seen=self.clock()
+                w.expires=self.last_seen+self.ttl
                 return {"ok":True}
         @router.post("/progress")
         def update(body:Update,authorization:str|None=Header(default=None),x_agent:str|None=Header(default=None),x_lease:str|None=Header(default=None)):
@@ -111,7 +120,8 @@ class PairedRenderer:
                         w.progress(body.encoded,body.total)
                     else:raise RenderError("invalid_progress")
                 except RenderError:raise HTTPException(409,"progress_rejected") from None
-                w.expires=self.clock()+self.ttl
+                self.last_seen=self.clock()
+                w.expires=self.last_seen+self.ttl
                 return {"ok":True}
         @router.put("/result/{kind}")
         async def upload(kind:str,request:Request,authorization:str|None=Header(default=None),x_agent:str|None=Header(default=None),x_lease:str|None=Header(default=None),x_sha256:str|None=Header(default=None)):

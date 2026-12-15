@@ -1,5 +1,7 @@
 name: Paired executor protocol POC (isolated)
 on:
+  push:
+    branches: [test/remote-owner-executor]
   workflow_dispatch:
 permissions:
   contents: read

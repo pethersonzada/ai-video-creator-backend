@@ -49,7 +49,11 @@ def main():
     p=argparse.ArgumentParser()
     for arg in ("url","token-file","ca","checkout","assets","python"):p.add_argument("--"+arg,required=True)
     p.add_argument("--node",default="/usr/bin/node")
+    p.add_argument("--authorized-provider",choices=("oci-always-free","modal-starter"),required=True)
+    p.add_argument("--once",action="store_true",help="bounded batch invocation; no idle polling")
     a=p.parse_args()
+    if os.environ.get("GITHUB_ACTIONS")=="true" or os.environ.get("KAGGLE_KERNEL_RUN_TYPE"):
+        raise ValueError("research_runner_not_authorized")
     url=urlsplit(a.url)
     if url.scheme!="https" or not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ("","/"):
         raise ValueError("https_origin_required")
@@ -60,6 +64,12 @@ def main():
     adapter=AtelierRenderer(a.checkout,a.assets,a.python,a.node)
     with httpx.Client(base_url=a.url.rstrip("/")+"/experimental/executor/v1/",verify=a.ca,headers={"Authorization":"Bearer "+token},timeout=20,follow_redirects=False,trust_env=False) as client:
         agent=secrets.token_hex(16)
+        if a.once:
+            # Allow the server a short time to claim after authenticated contact.
+            for _ in range(10):
+                if run_once(client,adapter,agent):return
+                time.sleep(.5)
+            return
         while True:
             try:
                 if not run_once(client,adapter,agent):time.sleep(2)
