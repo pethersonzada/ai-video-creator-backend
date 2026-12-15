@@ -38,7 +38,9 @@ changed=0; started=0
 cleanup() {
   rc=$?
   if ((rc!=0));then
-    if ((changed));then cp -p /var/backups/avc-mcp/Caddyfile.before "$caddy"; systemctl reload caddy || echo 'Caddy restore requires review';fi
+    if ((changed));then
+      if cmp -s "$caddy" "$tmp/Caddyfile";then cp -p /var/backups/avc-mcp/Caddyfile.before "$caddy";systemctl reload caddy || echo "Caddy restore requires review";else echo "Caddy changed concurrently; restore requires review";fi
+    fi
     if ((started));then systemctl disable --now avc-mcp || true;fi
     echo 'Install incomplete. Existing API preserved; do not rerun over partial files.'
   fi
@@ -103,7 +105,7 @@ install -d -o avc-mcp-runtime -g avc-mcp-runtime -m 0700 /run/avc-mcp
 set -a
 source "$config/environment"
 set +a
-runuser -u avc-mcp-runtime -- "$dest/venv/bin/python" -B -c 'import sys;sys.path.insert(0,"/opt/avc-mcp");from server import ssh_call; print(ssh_call("ssh_ping"));print(ssh_call("queue_status"))'
+runuser -u avc-mcp-runtime -- "$dest/venv/bin/python" -B -c 'import sys;sys.path.insert(0,"/opt/avc-mcp");from server import ssh_call, _ssh_transport; print(ssh_call("ssh_ping"));print(ssh_call("queue_status")); assert _ssh_transport("id").returncode != 0; assert _ssh_transport("ssh_ping","/dev/null").returncode != 0; print("PASS: arbitrary command and untrusted host key rejected")'
 unset AVC_SSH_KEY_B64 AVC_OWNER_SUB AVC_CLERK_ISSUER
 started=1
 systemctl enable --now avc-mcp

@@ -67,9 +67,8 @@ def authenticate(token):
         raise ValueError("Wrong token target")
     return claims(token,JWKS.get_signing_key_from_jwt(token).key)
 
-def ssh_call(op):
-    if op not in OPS:
-        raise ValueError("Unknown operation")
+def _ssh_transport(op, known_hosts="/etc/avc-mcp/known_hosts"):
+    # Only ssh_call is exposed to the tool layer; bootstrap uses this for negative tests.
     secret=base64.b64decode(os.environ["AVC_SSH_KEY_B64"],validate=True)
     if len(secret)>8192 or not secret.startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----"):
         raise ValueError("Invalid SSH credential")
@@ -78,12 +77,18 @@ def ssh_call(op):
         key.write(secret);key.flush()
         args=["/usr/bin/ssh","-F","/dev/null","-T","-i",key.name,
               "-o","IdentitiesOnly=yes","-o","IdentityAgent=none","-o","BatchMode=yes",
-              "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/avc-mcp/known_hosts",
+              "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile="+known_hosts,
               "-o","GlobalKnownHostsFile=/dev/null","-o","HostKeyAlgorithms=ssh-ed25519",
               "-o","ConnectTimeout=4","-o","ServerAliveInterval=3","-o","ServerAliveCountMax=1",
               "-o","LogLevel=ERROR","avc-mcp-ssh@127.0.0.1",op]
         r=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,timeout=18,
                          env={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":"/nonexistent"})
+    return r
+
+def ssh_call(op):
+    if op not in OPS:
+        raise ValueError("Unknown operation")
+    r=_ssh_transport(op)
     if r.returncode or len(r.stdout)>48000:
         raise RuntimeError("Restricted SSH operation failed")
     data=json.loads(r.stdout)
