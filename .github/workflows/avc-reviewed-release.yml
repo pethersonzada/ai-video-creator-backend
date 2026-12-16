@@ -19,5 +19,5 @@ jobs:
           cd deploy/auth0-mcp
           python3 -m venv /tmp/mcp-test
           /tmp/mcp-test/bin/pip install --only-binary=:all: -r requirements.txt
-          bash -n maintenance.sh
+          bash -n maintenance.sh install-reviewed-control.sh
           /tmp/mcp-test/bin/python -B -m unittest -v test_release_control test_admin test_policy test_server test_nginx
