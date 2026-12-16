@@ -7,9 +7,10 @@ from jwt import PyJWKClient
 HOST="137-131-243-114.sslip.io"
 RESOURCE="https://"+HOST+"/infra/mcp"
 META="/.well-known/oauth-protected-resource/infra/mcp"
-ISSUER="https://bevans.us.auth0.com/"
-READ="avc:read"
-PROBE="avc:probe"
+ISSUER="https://petherson-cloud.us.auth0.com/"
+READ="infra:read"
+PROBE="infra:files"
+SCOPES=frozenset("infra:read infra:backup infra:files infra:deploy infra:services infra:database infra:packages infra:network infra:security infra:system infra:restore".split())
 CLIENT=os.environ.get("AVC_AUTH0_CLIENT_ID","")
 OWNER=os.environ.get("AVC_AUTH0_OWNER_SUB","")
 if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}",CLIENT):
@@ -37,7 +38,7 @@ def verify_claims(token,key):
     scope=d.get("scope","")
     if not isinstance(scope,str) or READ not in scope.split():
         raise ValueError("Missing required scope")
-    return frozenset(scope.split())
+    return frozenset(scope.split()) & SCOPES
 
 def authenticate(token):
     if len(token)>16384 or token.count(".")!=2:

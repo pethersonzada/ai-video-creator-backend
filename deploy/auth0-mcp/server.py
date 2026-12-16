@@ -18,14 +18,16 @@ from mcp.types import ToolAnnotations
 from starlette.responses import JSONResponse
 
 from policy import (HOST,RESOURCE,META,ISSUER,READ,PROBE,CLIENT,OWNER,JWKS,
-                    verify_claims,authenticate,write_probe_at)
+                    verify_claims,authenticate,write_probe_at,SCOPES)
+import admin_tools
 
 LOG=logging.getLogger("avc-mcp")
 SCOPE=contextvars.ContextVar("avc_scope",default=frozenset())
+TOKEN=contextvars.ContextVar("avc_access_token",default="")
 AUTH_SLOTS=asyncio.Semaphore(2)
 OP_SLOTS=asyncio.Semaphore(2)
 STATE=Path("/var/lib/avc-auth0-mcp")
-CHALLENGE='Bearer resource_metadata="https://'+HOST+META+'", scope="'+READ+" "+PROBE+'"'
+CHALLENGE='Bearer resource_metadata="https://'+HOST+META+'", scope="'+" ".join(sorted(SCOPES))+'"'
 
 def cmd(*args,timeout=4):
     r=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout,
@@ -99,9 +101,9 @@ def write_probe():
 TOOLS={
     "ping":(ping,"Confirm the actual AVC Oracle host and UTC time.",READ),
     "server_status":(resources,"Read actual CPU, RAM, disk, uptime and NVIDIA GPU if present.",READ),
-    "service_status":(service_status,"Read states of the fixed AVC infrastructure services.",READ),
-    "port_status":(port_status,"Test fixed local service ports; no caller-selected target.",READ),
-    "worker_status":(worker_status,"Read installed AVC worker service states.",READ),
+    "service_status":(service_status,"Read states of the fixed AVC infrastructure services.","infra:services"),
+    "port_status":(port_status,"Test fixed local service ports; no caller-selected target.","infra:network"),
+    "worker_status":(worker_status,"Read installed AVC worker service states.","infra:services"),
     "health_check":(health_check,"Query AVC health and readiness on localhost.",READ),
     "write_probe":(write_probe,"Create and read a fixed isolated diagnostic file; never modifies the AVC application.",PROBE)
 }
@@ -129,9 +131,10 @@ def register(name,fn,description,scope):
             raise RuntimeError("AVC operation failed") from None
     mcp.tool(name=name,description=description,annotations=ToolAnnotations(
         readOnlyHint=name!="write_probe",destructiveHint=False,idempotentHint=name!="write_probe",openWorldHint=False),
-        meta={"securitySchemes":[{"type":"oauth2","scopes":[READ] if scope==READ else [READ,PROBE]}]})(tool)
+        meta={"securitySchemes":[{"type":"oauth2","scopes":[READ] if scope==READ else [READ,scope]}]})(tool)
 PROBE_LOCK=asyncio.Lock()
 for n,(fn,desc,scope) in TOOLS.items():register(n,fn,desc,scope)
+admin_tools.register(mcp,SCOPE,TOKEN,STATE,OP_SLOTS)
 downstream=mcp.streamable_http_app()
 
 async def answer(scope,receive,send,status,data,headers=None):
@@ -152,7 +155,7 @@ async def app(scope,receive,send):
         return await answer(scope,receive,send,403,{"error":"invalid origin"})
     if scope["path"] in (META,"/.well-known/oauth-protected-resource") and scope["method"]=="GET":
         return await answer(scope,receive,send,200,{"resource":RESOURCE,"authorization_servers":[ISSUER],
-               "scopes_supported":[READ,PROBE,"offline_access"],"bearer_methods_supported":["header"]})
+               "scopes_supported":sorted(SCOPES)+["offline_access"],"bearer_methods_supported":["header"]})
     if scope["path"]!="/infra/mcp":
         return await answer(scope,receive,send,404,{"error":"not found"})
     auth=headers.get("authorization","")
@@ -184,6 +187,7 @@ async def app(scope,receive,send):
             delivered=True
             return {"type":"http.request","body":bytes(body),"more_body":False}
         receive=replay
-    token=SCOPE.set(scopes)
+    token=SCOPE.set(scopes);bearer=TOKEN.set(auth[7:])
     try:return await downstream(scope,receive,send)
-    finally:SCOPE.reset(token)
+    finally:
+        TOKEN.reset(bearer);SCOPE.reset(token)

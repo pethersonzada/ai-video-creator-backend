@@ -21,13 +21,13 @@ class TestAuth(unittest.TestCase):
     def token(self,**changes):
         now=int(time.time())
         d={"iss":server.ISSUER,"aud":[server.RESOURCE,server.ISSUER+"userinfo"],"sub":server.OWNER,
-           "azp":server.CLIENT,"iat":now,"exp":now+300,"scope":"avc:read avc:probe"}
+           "azp":server.CLIENT,"iat":now,"exp":now+300,"scope":"infra:read infra:files"}
         d.update(changes)
         return jwt.encode(d,self.key,algorithm="RS256",headers={"kid":"fixture","typ":"JWT"})
     def test_valid(self):
         self.assertIn(server.PROBE,server.verify_claims(self.token(),self.key.public_key()))
     def test_invalid_claims(self):
-        for d in ({"sub":"auth0|other"},{"aud":"https://other.invalid"},{"aud":[server.RESOURCE,"https://other.invalid"]},{"iss":"https://other.invalid"},{"azp":"other"},{"client_id":"other"},{"scope":"avc:probe"},{"exp":1},{"gty":"client-credentials"}):
+        for d in ({"sub":"auth0|other"},{"aud":"https://other.invalid"},{"aud":[server.RESOURCE,"https://other.invalid"]},{"iss":"https://other.invalid"},{"azp":"other"},{"client_id":"other"},{"scope":"infra:files"},{"exp":1},{"gty":"client-credentials"}):
             with self.subTest(d=d),self.assertRaises(Exception):server.verify_claims(self.token(**d),self.key.public_key())
     def test_signature(self):
         with self.assertRaises(jwt.InvalidSignatureError):
@@ -44,13 +44,13 @@ class TestAuth(unittest.TestCase):
             init=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}})
             self.assertEqual(init.status_code,200,init.text)
             tools=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-            self.assertEqual({t["name"] for t in tools.json()["result"]["tools"]},set(server.TOOLS))
+            self.assertEqual({t["name"] for t in tools.json()["result"]["tools"]},set(server.TOOLS)|set(server.admin_tools.TOOL_NAMES))
             for name in ("ping","server_status","write_probe"):
                 res=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{}}})
                 self.assertEqual(res.status_code,200,res.text)
                 self.assertFalse(res.json()["result"].get("isError",False),res.text)
             self.assertTrue((Path(td)/"write-probe.json").is_file())
-            h["Authorization"]="Bearer "+self.token(scope="avc:read")
+            h["Authorization"]="Bearer "+self.token(scope="infra:read")
             denied=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_probe","arguments":{}}})
             self.assertEqual(denied.status_code,403)
 

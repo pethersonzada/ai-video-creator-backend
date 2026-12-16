@@ -14,11 +14,11 @@ class Policy(unittest.TestCase):
     def token(self,**changes):
         now=int(time.time())
         d={"iss":p.ISSUER,"aud":[p.RESOURCE,p.ISSUER+"userinfo"],"sub":p.OWNER,
-           "azp":p.CLIENT,"iat":now,"exp":now+300,"scope":"avc:read avc:probe"}
+           "azp":p.CLIENT,"iat":now,"exp":now+300,"scope":"infra:read infra:files"}
         d.update(changes)
         return jwt.encode(d,self.key,algorithm="RS256",headers={"kid":"fixture","typ":"JWT"})
     def test_valid(self):
-        self.assertEqual(p.verify_claims(self.token(),self.key.public_key()),{"avc:read","avc:probe"})
+        self.assertEqual(p.verify_claims(self.token(),self.key.public_key()),{"infra:read","infra:files"})
     def test_wrong_identity(self):
         for d in ({"sub":"auth0|other"},{"sub":"google-oauth2|other"},{"azp":"other"},{"client_id":"other"},{"gty":"client-credentials"}):
             with self.subTest(d=d),self.assertRaises(Exception):p.verify_claims(self.token(**d),self.key.public_key())
@@ -31,8 +31,8 @@ class Policy(unittest.TestCase):
         for d in ({"exp":1},{"nbf":int(time.time())+1000},{"iat":int(time.time())+1000}):
             with self.subTest(d=d),self.assertRaises(Exception):p.verify_claims(self.token(**d),self.key.public_key())
     def test_scope(self):
-        with self.assertRaises(ValueError):p.verify_claims(self.token(scope="avc:probe"),self.key.public_key())
-        self.assertNotIn(p.PROBE,p.verify_claims(self.token(scope="avc:read"),self.key.public_key()))
+        with self.assertRaises(ValueError):p.verify_claims(self.token(scope="infra:files"),self.key.public_key())
+        self.assertNotIn(p.PROBE,p.verify_claims(self.token(scope="infra:read"),self.key.public_key()))
     def test_wrong_signature(self):
         key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
         with self.assertRaises(jwt.InvalidSignatureError):p.verify_claims(self.token(),key.public_key())
