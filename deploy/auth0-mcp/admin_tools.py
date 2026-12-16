@@ -66,7 +66,7 @@ def register(mcp,SCOPE,TOKEN,STATE,slots):
     def add(name,fn,desc,scopes,write=False,critical=False):
         mcp.tool(name=name,description=desc,annotations=ToolAnnotations(
             readOnlyHint=not write,destructiveHint=critical,idempotentHint=not write,openWorldHint=False),
-            meta={"securitySchemes":[{"type":"oauth2","scopes":scopes}]})(fn)
+            meta={"securitySchemes":[{"type":"oauth2","scopes":list(dict.fromkeys(scopes))}]})(fn)
     async def remote(request,scope):
         require(scope)
         try:

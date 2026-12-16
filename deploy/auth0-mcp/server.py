@@ -149,6 +149,7 @@ async def answer(scope,receive,send,status,data,headers=None):
 async def app(scope,receive,send):
     if scope["type"]=="lifespan":return await downstream(scope,receive,send)
     if scope["type"]!="http":return
+    rpc="none"
     headers={}
     for k,v in scope["headers"]:
         k=k.decode("latin1").lower()
@@ -185,6 +186,8 @@ async def app(scope,receive,send):
         # Enforce write scope at the authenticated HTTP boundary as well as inside tool.
         try:request=json.loads(body)
         except (ValueError,TypeError):request=None
+        if isinstance(request,dict) and request.get("method") in ("initialize","notifications/initialized","tools/list","tools/call","ping","resources/list","resources/templates/list","prompts/list"):
+            rpc=request["method"]
         if isinstance(request,list):return await answer(scope,receive,send,400,{"error":"batch requests unsupported"})
         if isinstance(request,dict) and request.get("method")=="tools/call" and isinstance(request.get("params"),dict) and request["params"].get("name")=="write_probe" and PROBE not in scopes:
             return await answer(scope,receive,send,403,{"error":"insufficient scope"},{"WWW-Authenticate":CHALLENGE+', error="insufficient_scope"'})
@@ -196,6 +199,10 @@ async def app(scope,receive,send):
             return {"type":"http.request","body":bytes(body),"more_body":False}
         receive=replay
     token=SCOPE.set(scopes);bearer=TOKEN.set(auth[7:])
-    try:return await downstream(scope,receive,send)
+    async def observed_send(message):
+        if message["type"]=="http.response.start":
+            LOG.info("mcp_http method=%s rpc=%s status=%d",scope["method"],rpc,message["status"])
+        await send(message)
+    try:return await downstream(scope,receive,observed_send)
     finally:
         TOKEN.reset(bearer);SCOPE.reset(token)

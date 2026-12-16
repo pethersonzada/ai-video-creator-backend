@@ -45,6 +45,10 @@ class TestAuth(unittest.TestCase):
             self.assertEqual(init.status_code,200,init.text)
             tools=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
             self.assertEqual({t["name"] for t in tools.json()["result"]["tools"]},set(server.TOOLS)|set(server.admin_tools.TOOL_NAMES))
+            for descriptor in tools.json()["result"]["tools"]:
+                for scheme in descriptor["_meta"]["securitySchemes"]:
+                    scopes=scheme["scopes"]
+                    self.assertEqual(len(scopes),len(set(scopes)),descriptor["name"])
             for name in ("ping","server_status","write_probe"):
                 res=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{}}})
                 self.assertEqual(res.status_code,200,res.text)
