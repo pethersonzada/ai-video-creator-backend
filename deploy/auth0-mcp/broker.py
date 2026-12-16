@@ -16,8 +16,8 @@ def run(*args,timeout=7):
     return p.stdout.decode("utf-8","replace").strip()
 
 def db(sql):
-    out=run("/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql","-XAt","-v","ON_ERROR_STOP=1","-d","ai_video","-c","SET statement_timeout='3000ms'; "+sql)
-    return json.loads(out.splitlines()[-1])
+    out=run("/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql","-XAtq","-v","ON_ERROR_STOP=1","-d","ai_video","-c","SET statement_timeout='3000ms'; "+sql)
+    return json.loads(out)
 
 def unit(name):
     out=run("/usr/bin/systemctl","show",name,"--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,MemoryMax,NoNewPrivileges,User,InvocationID,ExecMainStartTimestamp,ExecMainExitTimestamp","--no-pager")
@@ -39,15 +39,18 @@ def render_status():
         return {"available":False,"reason":"render_path_not_allowlisted"}
     p=pathlib.Path(root)/"tasks.sqlite3"
     if not p.is_file() or p.resolve()!=p:return {"available":False,"reason":"render_ledger_unavailable"}
-    with sqlite3.connect("file:"+quote(str(p))+"?mode=ro",uri=True,timeout=1) as con:
-        rows=con.execute("SELECT state,count(*),sum(frames),sum(total) FROM tasks GROUP BY state LIMIT 16").fetchall()
+    try:
+        with sqlite3.connect("file:"+quote(str(p))+"?mode=ro",uri=True,timeout=1) as con:
+            rows=con.execute("SELECT state,count(*),sum(frames),sum(total) FROM tasks GROUP BY state LIMIT 16").fetchall()
+    except sqlite3.Error:
+        return {"available":False,"reason":"render_ledger_unreadable"}
     return {"available":True,"states":[{"state":s if s in STATUS else "other","count":n,"frames":f,"total":t} for s,n,f,t in rows]}
 
 def logs(audit=False):
-    args=["/usr/bin/journalctl","--no-pager","-n","100","-o","json"]
-    if audit:args+=["-t","avc-admin-broker","+", "-u","avc-auth0-mcp.service"]
-    else:args+=["-u","ai-video-creator.service"]
-    raw=run(*args)
+    args=["/usr/bin/journalctl","--no-pager","-n","100","-o","json","--output-fields=MESSAGE"]
+    if audit:
+        raw=run(*args,"-t","avc-admin-broker")+"\n"+run(*args,"-u","avc-auth0-mcp.service")
+    else:raw=run(*args,"-u","ai-video-creator.service")
     result=[]
     for line in raw.splitlines():
         try:
@@ -74,7 +77,7 @@ def logs(audit=False):
                     if safe:item["schema_issues"]=safe[:8]
             result.append(item)
         except (TypeError,ValueError):continue
-    return {"events":result[-40:],"policy":"Allowlisted events only, no raw logs or credentials"}
+    return {"events":sorted(result,key=lambda x:x["utc_epoch"])[-40:],"policy":"Allowlisted events only, no raw logs or credentials"}
 
 def backup_status():
     results=[]
@@ -192,9 +195,13 @@ def main():
         data=handle(req)
         result={"ok":True,"result":data}
         outcome="ok"
-    except Exception:
+    except Exception as exc:
         result={"ok":False,"error":"refused or unavailable"}
         outcome="denied"
+        # Fixed exception categories only: never include database output, tokens or exception strings.
+        category=type(exc).__name__
+        if category not in {"JSONDecodeError","RuntimeError","TimeoutExpired","ValueError","PermissionError","FileNotFoundError","OperationalError","InvalidTokenError","ExpiredSignatureError"}:category="other"
+        print("broker_failure operation="+op+" category="+category,file=sys.stderr)
     # No tokens, paths from caller or exception details in the journal.
     print("operation="+op+" result="+outcome,file=sys.stderr)
     print(json.dumps(result,ensure_ascii=True,separators=(",",":")))

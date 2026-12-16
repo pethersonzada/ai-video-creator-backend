@@ -1,4 +1,4 @@
-import os,tempfile,time,unittest
+import json,os,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 os.environ["AVC_MCP_TEST"]="1"
@@ -8,6 +8,17 @@ import admin_tools as a
 import broker as b
 from patch_caddy import patch as caddy_patch
 class AdminTest(unittest.TestCase):
+    def test_database_multiline_json(self):
+        with patch.object(b,"run",return_value='[{"state":"failed","count":5},\n {"state":"succeeded","count":2}]') as run:
+            self.assertEqual(b.counts(),[{"state":"failed","count":5},{"state":"succeeded","count":2}])
+            self.assertIn("-XAtq",run.call_args.args)
+    def test_audit_separate_queries_and_redaction(self):
+        def event(t,msg):return json.dumps({"__REALTIME_TIMESTAMP":str(t*1000000),"MESSAGE":msg})
+        with patch.object(b,"run",side_effect=[event(20,"operation=queue_status result=ok secret=private"),event(10,"operation=ping result=ok")+ "\n"+event(30,"unexpected credential")]) as run:
+            out=b.logs(True)
+            self.assertEqual(out["events"],[{"utc_epoch":10,"operation":"ping","result":"ok"},{"utc_epoch":20,"operation":"queue_status","result":"ok"}])
+            self.assertEqual(run.call_args_list[0].args[-2:],("-t","avc-admin-broker"))
+            self.assertEqual(run.call_args_list[1].args[-2:],("-u","avc-auth0-mcp.service"))
     def test_isolated_workspace_and_hash(self):
         with tempfile.TemporaryDirectory() as td:
             state=Path(td)
