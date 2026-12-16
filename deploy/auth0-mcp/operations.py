@@ -12,6 +12,7 @@ READ_OPS={
  "security_status":"infra:security",
  "docker_status":"infra:system",
  "operation_status":"infra:read",
+ "mcp_update_status":"infra:system",
 }
 MUTATIONS={
  "restart_service":("infra:services","Restart only ai-video-creator; refuse active queue."),

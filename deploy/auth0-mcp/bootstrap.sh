@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 && $(hostname) == instance-hunter-amd-84a37a26 ]] || { echo "Host/privilege mismatch";exit 1; }
-[[ $# == 1 && ( $1 == --install || $1 == --preflight ) ]] || exit 2
+[[ ( $# == 1 && $1 == --preflight ) || ( $# == 3 && $1 == --install ) ]] || exit 2
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 cd /tmp
 dest=/opt/avc-auth0-mcp
@@ -21,8 +21,14 @@ echo "Local TCP listeners:"
 ss -ltnH | awk '{print $4}' | sort -u
 if [[ -f $conf/installed ]];then
   systemctl is-active --quiet "$service"
+  systemctl is-active --quiet avc-admin-broker.socket
+  if [[ $1 == --install ]];then
+    grep -Fxq "AVC_AUTH0_CLIENT_ID=$2" "$conf/environment"
+    grep -Fxq "AVC_AUTH0_OWNER_SUB=$3" "$conf/environment"
+  fi
   curl -fsS --max-time 10 "https://$host$meta";echo
   [[ $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$resource") == 401 ]]
+  curl -fsS --max-time 8 "https://$host/ready" >/dev/null
   echo "Already installed; no changes.";exit 0
 fi
 # Preserve the real HTTPS proxy. Do not install a competing proxy.
@@ -57,8 +63,9 @@ done
 ! id "$service" >/dev/null 2>&1
 for c in python3 curl runuser systemctl git openssl "$proxy";do command -v "$c" >/dev/null;done
 # Public configuration identifiers, not a client secret.
-client=LrDoIvWwECfY3P3RG4PemQzqzXFHhcrI
-owner='auth0|6b21ee4816e72c77affd7af0'
+client=$2
+owner=$3
+[[ "$client" =~ ^[A-Za-z0-9_-]{16,128}$ && "$owner" =~ ^auth0\|[A-Za-z0-9_-]{8,128}$ ]] || { echo "Invalid public Auth0 identifiers";exit 2; }
 [[ "$(git hash-object "$src/../owner-strict-storyboard.sh")" == 11ffe751e84a4219b48d65126844ce045a70eda2 ]] || { echo "Pinned deploy script mismatch";exit 1; }
 systemctl is-active --quiet ai-video-creator
 [[ "$(systemctl show -p User --value ai-video-creator)" == ai-video ]]

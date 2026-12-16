@@ -22,6 +22,12 @@ from policy import (HOST,RESOURCE,META,ISSUER,READ,PROBE,CLIENT,OWNER,JWKS,
 import admin_tools
 
 LOG=logging.getLogger("avc-mcp")
+LOG.setLevel(logging.INFO)
+if not LOG.handlers:
+    handler=logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    LOG.addHandler(handler)
+LOG.propagate=False
 SCOPE=contextvars.ContextVar("avc_scope",default=frozenset())
 TOKEN=contextvars.ContextVar("avc_access_token",default="")
 AUTH_SLOTS=asyncio.Semaphore(2)
@@ -168,8 +174,10 @@ async def app(scope,receive,send):
         return await answer(scope,receive,send,401,{"error":"invalid access token"},{"WWW-Authenticate":CHALLENGE+', error="invalid_token"'})
     if scope["method"]=="POST":
         body=bytearray()
+        deadline=time.monotonic()+8
         while True:
-            msg=await receive()
+            try:msg=await asyncio.wait_for(receive(),timeout=max(.01,deadline-time.monotonic()))
+            except asyncio.TimeoutError:return await answer(scope,receive,send,408,{"error":"request timeout"})
             if msg["type"]=="http.disconnect":return
             body.extend(msg.get("body",b""))
             if len(body)>65536:return await answer(scope,receive,send,413,{"error":"body too large"})

@@ -20,7 +20,7 @@ def db(sql):
     return json.loads(out.splitlines()[-1])
 
 def unit(name):
-    out=run("/usr/bin/systemctl","show",name,"--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,MemoryMax,NoNewPrivileges,User","--no-pager")
+    out=run("/usr/bin/systemctl","show",name,"--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,MemoryMax,NoNewPrivileges,User,InvocationID,ExecMainStartTimestamp,ExecMainExitTimestamp","--no-pager")
     return dict(x.split("=",1) for x in out.splitlines() if "=" in x)
 
 def counts():
@@ -132,6 +132,13 @@ def read(op):
             except Exception:result[n]="not confirmed"
         return {"packages":result}
     if op=="security_status":return {"mcp":unit("avc-auth0-mcp.service"),"broker_socket":unit("avc-admin-broker.socket"),"no_arbitrary_shell":True}
+    if op=="mcp_update_status":
+        root=pathlib.Path("/opt/avc-auth0-mcp")
+        result={}
+        for name in ("server.py","policy.py","admin_tools.py","operations.py","broker.py","maintenance.sh"):
+            p=root/name
+            if p.is_file() and not p.is_symlink() and p.stat().st_size<2000000:result[name]=hashlib.sha256(p.read_bytes()).hexdigest()
+        return {"source_sha256":result,"service":unit("avc-auth0-mcp.service"),"self_update_enabled":False}
     if op=="docker_status":
         if not pathlib.Path("/var/run/docker.sock").exists() or not shutil.which("docker",path=ENV["PATH"]):return {"available":False}
         raw=run("/usr/bin/docker","ps","-a","--format","{{.State}}")

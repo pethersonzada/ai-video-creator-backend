@@ -43,7 +43,7 @@ case "$op" in
   install -d -m 0700 "$dest"
   [[ $(df -Pk "$dest" | awk 'END {print $4}') -ge 1048576 ]]
   tmp=$(mktemp -d "$dest/.pending.XXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
+  trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf -- "$tmp"' EXIT
   export GNUPGHOME="$tmp/gnupg"
   install -d -m 0700 "$GNUPGHOME"
   # A consistent database dump streamed into encryption; no plaintext dump on disk.
@@ -51,7 +51,7 @@ case "$op" in
     gpg --batch --yes --no-tty --pinentry-mode loopback --passphrase-file "$key" --symmetric --cipher-algo AES256 --output "$tmp/ai_video.gpg" 2>"$tmp/gpg.err"
   [[ -s "$tmp/ai_video.gpg" ]]
   gpg --batch --no-tty --pinentry-mode loopback --passphrase-file "$key" --decrypt "$tmp/ai_video.gpg" 2>"$tmp/check.err" |
-    pg_restore --list >/dev/null 2>"$tmp/list.err"
+    { pg_restore --list >/dev/null 2>"$tmp/list.err"; cat >/dev/null; }
   name=ai_video-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 4).gpg
   mv -T "$tmp/ai_video.gpg" "$dest/$name"
   echo "Encrypted backup created; archive catalog checked. Restore not tested."
