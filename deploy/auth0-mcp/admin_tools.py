@@ -5,7 +5,7 @@ from typing import Literal
 from mcp.types import ToolAnnotations
 from operations import READ_OPS,MUTATIONS
 LOG=logging.getLogger("avc-mcp")
-TOOL_NAMES=tuple(READ_OPS)+("auth_scopes","workspace_list","file_read","file_write","prepare_operation","execute_operation")
+TOOL_NAMES=tuple(READ_OPS)+("auth_scopes","workspace_list","file_read","file_write","prepare_operation","execute_operation","prepare_release","confirm_release")
 Action=Literal["restart_service","create_backup","deploy_backend","rollback_backend"]
 NAME=re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\.(txt|md|json|py|sh|sql)")
 LIMIT=16000
@@ -104,3 +104,10 @@ def register(mcp,SCOPE,TOKEN,STATE,slots):
     async def execute_operation(operation:Action,confirmation:str)->dict:
         return await remote({"kind":"execute","operation":operation,"confirmation":confirmation},MUTATIONS[operation][0])
     add("execute_operation",execute_operation,"CRITICAL: execute only after the owner explicitly confirms the exact current prepared operation. One-use expiring confirmation. Never synthesize approval.",["infra:read"],write=True,critical=True)
+
+    async def prepare_release(manifest:str)->dict:
+        return await remote({"kind":"prepare_selection","operation":"select_release","manifest":manifest},"infra:deploy")
+    add("prepare_release",prepare_release,"Prepare exact backend manifest (revision, branch, run_id, files with before/after blob hashes, guards). Show all details and obtain explicit owner approval. Does not deploy.",["infra:read","infra:deploy"],write=True)
+    async def confirm_release(confirmation:str)->dict:
+        return await remote({"kind":"confirm_selection","operation":"select_release","confirmation":confirmation},"infra:deploy")
+    add("confirm_release",confirm_release,"Select exactly the prepared release only after explicit owner approval. Separate deployment approval required. Never synthesize approval.",["infra:read","infra:deploy"],write=True,critical=True)

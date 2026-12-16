@@ -35,6 +35,10 @@ class AdminTest(unittest.TestCase):
             for req in ({"token":"fixture","kind":"read","operation":"queue_status"},{"token":"fixture","kind":"execute","operation":"deploy_backend"},{"token":"fixture","kind":"read","operation":"shell"}):
                 with self.assertRaises(ValueError):b.handle(req)
             run.assert_not_called()
+    def test_selection_requires_deploy_scope(self):
+        with patch.object(b,"authenticate",return_value={"infra:read"}),patch.object(b.selection,"prepare") as prepare:
+            with self.assertRaises(ValueError):b.handle({"token":"fixture","kind":"prepare_selection","operation":"select_release","manifest":"{}"})
+            prepare.assert_not_called()
     def test_confirmation_one_use_and_exact_operation(self):
         with tempfile.TemporaryDirectory() as td,patch.object(b,"STATE",Path(td)),patch.object(b,"run",return_value="") as run,patch.object(b,"unit",return_value={"ActiveState":"inactive"}),patch.object(b.release,"summary",return_value={"plan_sha256":"fixture"}),patch.object(b.release,"stage_approval") as staged:
             t=b.ticket("prepare","deploy_backend")

@@ -26,7 +26,7 @@ def secure_read(path,limit=256000):
 def validate_plan(p):
     require(type(p) is dict and set(p)=={"revision","branch","run_id","files","guards"},"Invalid release manifest")
     require(isinstance(p["revision"],str) and HEX.fullmatch(p["revision"]),"Invalid revision")
-    require(isinstance(p["branch"],str) and re.fullmatch(r"fix/[a-z0-9-]{1,64}",p["branch"]),"Invalid release branch")
+    require(p["branch"] in ("fix/avc-compact-storyboard","fix/avc-ordered-direction"),"Invalid release branch")
     require(type(p["run_id"]) is int and 0<p["run_id"]<10**13,"Invalid workflow run")
     f,g=p["files"],p["guards"]
     require(type(f) is dict and type(g) is dict and f and set(f).isdisjoint(g) and set(f)|set(g)==ALLOWED,"Invalid source allowlist")
@@ -35,7 +35,8 @@ def validate_plan(p):
     require(all(isinstance(x,str) and HEX.fullmatch(x) for x in g.values()),"Invalid guard hash")
     return p
 def plan():
-    raw=secure_read(PLAN,16000)
+    selected=STATE/"selected-release.json"
+    raw=secure_read(selected if selected.exists() else PLAN,16000)
     return validate_plan(json.loads(raw)),digest(raw)
 def summary():
     p,d=plan()
@@ -81,10 +82,15 @@ def verify_ci(p):
     url=f"https://api.github.com/repos/{REPO}/actions/runs/{p['run_id']}"
     r=json.loads(get(url))
     require(r.get("head_sha")==p["revision"] and r.get("head_branch")==p["branch"] and r.get("head_repository",{}).get("full_name")==REPO and r.get("status")=="completed" and r.get("conclusion")=="success" and r.get("path","").split("@")[0]==".github/workflows/compact-episode.yml","Candidate CI not approved")
+    workflow=get(f"https://raw.githubusercontent.com/{REPO}/{p['revision']}/.github/workflows/compact-episode.yml",16000)
+    require(blob(workflow)=="95b23d50699e82d130310a6b56debf2ad7657974","Unreviewed CI workflow")
     jobs=json.loads(get(url+"/jobs?per_page=100"))["jobs"]
     require(len(jobs)==1 and jobs[0].get("name")=="candidate" and jobs[0].get("conclusion")=="success","Candidate job not approved")
 def fetch_sources(p):
     data={}
+    for name,expected in p["guards"].items():
+        raw=get(f"https://raw.githubusercontent.com/{REPO}/{p['revision']}/{name}",256000)
+        require(blob(raw)==expected,"CI guard source mismatch")
     for name,hashes in p["files"].items():
         raw=get(f"https://raw.githubusercontent.com/{REPO}/{p['revision']}/{name}",256000)
         require(blob(raw)==hashes["after"],"Pinned source mismatch")

@@ -31,7 +31,20 @@ class ReleaseTests(unittest.TestCase):
         wrong={"head_sha":"0"*40,"head_branch":self.p["branch"],"head_repository":{"full_name":r.REPO},"status":"completed","conclusion":"success","path":".github/workflows/compact-episode.yml"}
         with patch.object(r,"get",return_value=json.dumps(wrong).encode()):
             with self.assertRaises(RuntimeError):r.verify_ci(self.p)
+    def test_selection_rejects_changed_baseline(self):
+        import release_selection as s
+        with tempfile.TemporaryDirectory() as td,patch.object(s,"check_baseline",side_effect=RuntimeError("baseline")):
+            with self.assertRaises(RuntimeError):s.prepare(Path(td),json.dumps(self.p))
+            self.assertFalse((Path(td)/"pending-selection.json").exists())
+    def test_selection_confirmation_bound_to_manifest(self):
+        import release_selection as s
+        with tempfile.TemporaryDirectory() as td,patch.object(s,"check_baseline"),patch.object(r,"plan",return_value=(self.p,"previous")):
+            state=Path(td)
+            out=s.prepare(state,json.dumps(self.p))
+            self.assertEqual(out["plan_sha256"],r.digest(s.canonical(self.p)))
+            self.assertFalse((state/"selected-release.json").exists())
+            self.assertTrue(out["requires_explicit_owner_approval"])
     def test_wrong_blob_is_not_compiled(self):
         with patch.object(r,"get",return_value=b"pass\n"):
-            with self.assertRaisesRegex(RuntimeError,"Pinned source"):r.fetch_sources(self.p)
+            with self.assertRaisesRegex(RuntimeError,"CI guard source mismatch|Pinned source"):r.fetch_sources(self.p)
 if __name__=="__main__":unittest.main()

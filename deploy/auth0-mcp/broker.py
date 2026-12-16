@@ -3,6 +3,7 @@ import fcntl, hashlib, json, os, pathlib, re, secrets, shutil, socket, sqlite3, 
 from urllib.parse import quote
 from policy import authenticate, READ, OWNER
 from operations import READ_OPS,MUTATIONS,UNITS
+import release_selection as selection
 import release_control as release
 
 STATE=pathlib.Path("/var/lib/avc-admin-control")
@@ -61,7 +62,7 @@ def logs(audit=False):
             if audit:
                 m=re.search(r"\b(?:admin_operation|operation)=([a-z_]{1,48}) result=(ok|failed|denied|prepared|accepted)\b",msg)
                 if not m:continue
-                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute"}:continue
+                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"select_release","ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute"}:continue
                 item.update(operation=m[1],result=m[2])
             else:
                 m=re.search(r"\b(job_failed|job_completed|job_started|job_interrupted|production_attempt_failed|queue_database_unavailable)\b",msg)
@@ -114,6 +115,7 @@ def git_status():
     return {"deployment":p.name,"git_revision":rev,"tracked_changes":dirty,"source_blob_hashes":hashes}
 
 def read(op):
+    if op=="release_status":return release.summary()
     if op=="queue_status":return {"storyboard":counts()}
     if op=="generation_status":
         recent=db("SELECT coalesce(json_agg(t),'[]'::json) FROM (SELECT CASE WHEN request->'production'->>'operation' IN ('idea','outline','episode','scene') THEN request->'production'->>'operation' ELSE 'other' END AS stage,status,attempt,CASE WHEN error_code ~ '^[a-z_]{1,48}$' THEN error_code ELSE NULL END AS code,extract(epoch from updated_at)::bigint AS updated FROM video_jobs ORDER BY updated_at DESC LIMIT 8) t;")
@@ -184,9 +186,19 @@ def ticket(kind,op,confirmation=None):
         return {"operation":op,"accepted":True,"completed":False,"unit":UNITS[op],"check":"operation_status"}
 
 def handle(req):
-    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation"}:raise ValueError("invalid request")
+    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest"}:raise ValueError("invalid request")
     scopes=authenticate(req["token"])
     op=req["operation"];kind=req["kind"]
+    if op=="select_release" and kind in ("prepare_selection","confirm_selection"):
+        if not {READ,"infra:deploy"}<=scopes:raise ValueError("scope")
+        if kind=="prepare_selection":
+            if set(req)!={"token","kind","operation","manifest"}:raise ValueError("request")
+            with (STATE/"ticket.lock").open("a") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                return selection.prepare(STATE,req["manifest"])
+        if set(req)!={"token","kind","operation","confirmation"}:raise ValueError("request")
+        return selection.confirm(STATE,req["confirmation"],unit)
+    if "manifest" in req:raise ValueError("request")
     required=READ_OPS.get(op) if kind=="read" else MUTATIONS.get(op,(None,None))[0] if kind in ("prepare","execute") else None
     if not required or READ not in scopes or required not in scopes:raise ValueError("scope")
     if kind=="read":return read(op)
@@ -200,7 +212,7 @@ def main():
         if len(raw)>24576 or not raw.endswith(b"\n"):raise ValueError("request size")
         req=json.loads(raw)
         candidate=req.get("operation") if isinstance(req,dict) else None
-        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS):op=candidate
+        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS)|{"select_release"}:op=candidate
         data=handle(req)
         result={"ok":True,"result":data}
         outcome="ok"

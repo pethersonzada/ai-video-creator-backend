@@ -1,5 +1,6 @@
 """Fixed administrative capability catalog shared by MCP and privileged broker."""
 READ_OPS={
+ "release_status":"infra:deploy",
  "queue_status":"infra:database",
  "generation_status":"infra:database",
  "database_status":"infra:database",
