@@ -1,0 +1,12 @@
+[Unit]
+Description=AVC fixed administrative broker socket
+[Socket]
+ListenStream=/run/avc-admin-broker.sock
+SocketUser=root
+SocketGroup=avc-auth0-mcp
+SocketMode=0660
+Accept=yes
+MaxConnections=3
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

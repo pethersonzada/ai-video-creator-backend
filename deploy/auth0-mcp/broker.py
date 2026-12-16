@@ -1,0 +1,195 @@
+"""Root socket worker. Exact operations only; verifies the same signed bearer independently."""
+import fcntl, hashlib, json, os, pathlib, re, secrets, shutil, socket, sqlite3, subprocess, sys, time
+from urllib.parse import quote
+from policy import authenticate, READ, OWNER
+from operations import READ_OPS,MUTATIONS,UNITS
+
+STATE=pathlib.Path("/var/lib/avc-admin-control")
+BACKUPS=pathlib.Path("/var/backups/ai-video-creator")
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root"}
+STATUS={"queued","running","cancel_requested","cancelled","interrupted","failed","succeeded","completed","started","ok"}
+CODES=set("invalid_storyboard production_contract_invalid incomplete_output rate_limit circuit_open model_unavailable structured_output_unavailable provider_timeout network upstream upstream_deadline local_quota provider_disabled auth_failed billing_blocked price_not_zero trial_expired job_deadline queue_deadline restart invalid_provider_response invalid_json request_rejected credential_unreadable credential_echo_blocked".split())
+
+def run(*args,timeout=7):
+    p=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout,cwd="/",env=ENV)
+    if p.returncode or len(p.stdout)>524288:raise RuntimeError("fixed command failed")
+    return p.stdout.decode("utf-8","replace").strip()
+
+def db(sql):
+    out=run("/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql","-XAt","-v","ON_ERROR_STOP=1","-d","ai_video","-c","SET statement_timeout='3000ms'; "+sql)
+    return json.loads(out.splitlines()[-1])
+
+def unit(name):
+    out=run("/usr/bin/systemctl","show",name,"--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,MemoryMax,NoNewPrivileges,User","--no-pager")
+    return dict(x.split("=",1) for x in out.splitlines() if "=" in x)
+
+def counts():
+    return db("SELECT coalesce(json_agg(t),'[]'::json) FROM (SELECT CASE WHEN status IN ('queued','running','cancel_requested','cancelled','interrupted','failed','succeeded') THEN status ELSE 'other' END AS state,count(*) AS count FROM video_jobs GROUP BY 1) t;")
+
+def render_status():
+    # Only known, locally configured AVC render storage. Never return env contents.
+    root=None
+    for line in pathlib.Path("/etc/ai-video-creator.env").read_text().splitlines():
+        if line.startswith("AVC_RENDER_ROOT="):
+            root=line.split("=",1)[1].strip().strip("'\"")
+    if not root:return {"available":False,"reason":"render_root_not_configured"}
+    if not re.fullmatch(r"/var/lib/[A-Za-z0-9_./-]{1,180}",root) or ".." in root.split("/"):
+        return {"available":False,"reason":"render_path_not_allowlisted"}
+    if not (root.startswith("/var/lib/ai-video-creator/") or root in ("/var/lib/ai-video-creator","/var/lib/avc-render","/var/lib/ai-video-render")):
+        return {"available":False,"reason":"render_path_not_allowlisted"}
+    p=pathlib.Path(root)/"tasks.sqlite3"
+    if not p.is_file() or p.resolve()!=p:return {"available":False,"reason":"render_ledger_unavailable"}
+    with sqlite3.connect("file:"+quote(str(p))+"?mode=ro",uri=True,timeout=1) as con:
+        rows=con.execute("SELECT state,count(*),sum(frames),sum(total) FROM tasks GROUP BY state LIMIT 16").fetchall()
+    return {"available":True,"states":[{"state":s if s in STATUS else "other","count":n,"frames":f,"total":t} for s,n,f,t in rows]}
+
+def logs(audit=False):
+    args=["/usr/bin/journalctl","--no-pager","-n","100","-o","json"]
+    if audit:args+=["-u","avc-auth0-mcp.service","-t","avc-admin-broker"]
+    else:args+=["-u","ai-video-creator.service"]
+    raw=run(*args)
+    result=[]
+    for line in raw.splitlines():
+        try:
+            x=json.loads(line);msg=x.get("MESSAGE","")
+            if not isinstance(msg,str):continue
+            item={"utc_epoch":int(x.get("__REALTIME_TIMESTAMP","0"))//1000000}
+            if audit:
+                m=re.search(r"\b(?:admin_operation|operation)=([a-z_]{1,48}) result=(ok|failed|denied|prepared|accepted)\b",msg)
+                if not m:continue
+                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute"}:continue
+                item.update(operation=m[1],result=m[2])
+            else:
+                m=re.search(r"\b(job_failed|job_completed|job_started|job_interrupted|production_attempt_failed|queue_database_unavailable)\b",msg)
+                if not m:continue
+                item["event"]=m[1]
+                c=re.search(r"\bcode=([a-z_]{1,48})\b",msg)
+                if c:item["code"]=c[1] if c[1] in CODES else "other_redacted"
+                # Expose only a known schema path and Pydantic error type, never arbitrary text.
+                issues=re.search(r"\bissues=([^\r\n]{0,1000})",msg)
+                if issues:
+                    safe=[]
+                    for issue in issues[1].split(","):
+                        if re.fullmatch(r"(?:scenes|board|cast)(?:\.[a-zA-Z_][a-zA-Z_0-9]{0,30}|\.[0-9]{1,2}){0,12}:(?:literal_error|missing|extra_forbidden|int_type|float_type|string_type|list_type|too_long|too_short|value_error|string_pattern_mismatch|greater_than_equal|less_than_equal)",issue):safe.append(issue)
+                    if safe:item["schema_issues"]=safe[:8]
+            result.append(item)
+        except (TypeError,ValueError):continue
+    return {"events":result[-40:],"policy":"Allowlisted events only, no raw logs or credentials"}
+
+def backup_status():
+    results=[]
+    for root,dirs,files in os.walk(BACKUPS,followlinks=False):
+        rel=pathlib.Path(root).relative_to(BACKUPS)
+        if len(rel.parts)>=3:dirs[:]=[]
+        for name in files:
+            p=pathlib.Path(root)/name
+            if p.is_symlink() or not p.is_file() or not name.endswith((".gpg",".dump",".enc")):continue
+            st=p.stat()
+            results.append({"encrypted":name.endswith((".gpg",".enc")),"bytes":st.st_size,"mtime":int(st.st_mtime)})
+            if len(results)>1000:raise RuntimeError("too many backups")
+    return {"count":len(results),"latest":sorted(results,key=lambda x:x["mtime"],reverse=True)[:10],"restore_tested":False,"task":unit(UNITS["create_backup"])}
+
+def git_status():
+    p=pathlib.Path("/opt/ai-video-creator/current").resolve(strict=True)
+    if not p.is_relative_to("/opt/ai-video-creator"):raise ValueError("deployment path")
+    hashes={}
+    for n in ("ai_multi.py","production.py","jobs.py","app.py"):
+        f=p/n
+        if f.is_file() and not f.is_symlink() and f.stat().st_size<2000000:
+            data=f.read_bytes()
+            hashes[n]=hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()
+    rev=None;dirty=None
+    # Git status only as the unprivileged application identity; no diffs or remotes.
+    if (p/".git").exists():
+        try:
+            rev=run("/usr/sbin/runuser","-u","ai-video","--","/usr/bin/git","-C",str(p),"rev-parse","HEAD")
+            if not re.fullmatch(r"[0-9a-f]{40}",rev):rev=None
+            out=run("/usr/sbin/runuser","-u","ai-video","--","/usr/bin/git","--no-optional-locks","-C",str(p),"-c","core.fsmonitor=false","status","--porcelain","--untracked-files=no")
+            dirty=bool(out)
+        except Exception:pass
+    return {"deployment":p.name,"git_revision":rev,"tracked_changes":dirty,"source_blob_hashes":hashes}
+
+def read(op):
+    if op=="queue_status":return {"storyboard":counts()}
+    if op=="generation_status":
+        recent=db("SELECT coalesce(json_agg(t),'[]'::json) FROM (SELECT CASE WHEN request->'production'->>'operation' IN ('idea','outline','episode','scene') THEN request->'production'->>'operation' ELSE 'other' END AS stage,status,attempt,CASE WHEN error_code ~ '^[a-z_]{1,48}$' THEN error_code ELSE NULL END AS code,extract(epoch from updated_at)::bigint AS updated FROM video_jobs ORDER BY updated_at DESC LIMIT 8) t;")
+        for item in recent:
+            if item["status"] not in STATUS:item["status"]="other"
+            if item["code"] and item["code"] not in CODES:item["code"]="other_redacted"
+        return {"recent_storyboard_jobs":recent,"render":render_status()}
+    if op=="database_status":
+        return db("SELECT json_build_object('database',current_database(),'server_version',current_setting('server_version'),'size_bytes',pg_database_size(current_database()),'connections',(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()));")
+    if op=="migration_status":
+        return db("SELECT json_build_object('video_jobs',to_regclass('video_jobs') IS NOT NULL,'byok_calls',to_regclass('byok_calls') IS NOT NULL,'production_series',to_regclass('production_series') IS NOT NULL,'job_events',to_regclass('job_events') IS NOT NULL,'attempt_column',EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='video_jobs' AND column_name='attempt'),'migration_ledger',to_regclass('schema_migrations') IS NOT NULL);")
+    if op=="backup_status":return backup_status()
+    if op=="git_status":return git_status()
+    if op=="read_logs":return logs()
+    if op=="audit_status":return logs(True)
+    if op=="package_status":
+        result={}
+        for n in ("python3","postgresql","nginx","caddy","ffmpeg","git","docker.io","openssl","gnupg"):
+            try:result[n]=run("/usr/bin/dpkg-query","-W","-f=\${Version}",n)
+            except Exception:result[n]="not confirmed"
+        return {"packages":result}
+    if op=="security_status":return {"mcp":unit("avc-auth0-mcp.service"),"broker_socket":unit("avc-admin-broker.socket"),"no_arbitrary_shell":True}
+    if op=="docker_status":
+        if not pathlib.Path("/var/run/docker.sock").exists() or not shutil.which("docker",path=ENV["PATH"]):return {"available":False}
+        raw=run("/usr/bin/docker","ps","-a","--format","{{.State}}")
+        states={}
+        for x in raw.splitlines():
+            x=x if x in ("running","exited","created","restarting","paused","dead","removing") else "other"
+            states[x]=states.get(x,0)+1
+        return {"available":True,"states":states}
+    if op=="operation_status":return {"operations":{k:unit(v) for k,v in UNITS.items()}}
+    raise ValueError("unknown operation")
+
+def ticket(kind,op,confirmation=None):
+    if op not in MUTATIONS:raise ValueError("unknown operation")
+    f=STATE/"pending.json"
+    with (STATE/"ticket.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if kind=="prepare":
+            phrase="CONFIRM "+op+" "+secrets.token_hex(8)
+            record={"operation":op,"confirmation":phrase,"expires":int(time.time())+300}
+            tmp=STATE/"pending.new"
+            tmp.write_text(json.dumps(record));os.replace(tmp,f)
+            return {"operation":op,"effect":MUTATIONS[op][1],"confirmation":phrase,"expires_in_seconds":300,
+                    "requires_explicit_owner_approval":True}
+        if not f.is_file():raise ValueError("no pending approval")
+        record=json.loads(f.read_text())
+        if record["operation"]!=op or record["expires"]<time.time() or not isinstance(confirmation,str) or not secrets.compare_digest(confirmation,record["confirmation"]):
+            raise ValueError("invalid or expired approval")
+        f.unlink()
+        # A fixed, root-owned systemd unit does the maintenance asynchronously.
+        run("/usr/bin/systemctl","start","--no-block",UNITS[op])
+        return {"operation":op,"accepted":True,"completed":False,"unit":UNITS[op],"check":"operation_status"}
+
+def handle(req):
+    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation"}:raise ValueError("invalid request")
+    scopes=authenticate(req["token"])
+    op=req["operation"];kind=req["kind"]
+    required=READ_OPS.get(op) if kind=="read" else MUTATIONS.get(op,(None,None))[0] if kind in ("prepare","execute") else None
+    if not required or READ not in scopes or required not in scopes:raise ValueError("scope")
+    if kind=="read":return read(op)
+    return ticket(kind,op,req.get("confirmation"))
+
+def main():
+    if os.geteuid()!=0 or socket.gethostname()!="instance-hunter-amd-84a37a26":return
+    op="unknown"
+    try:
+        raw=sys.stdin.buffer.readline(24577)
+        if len(raw)>24576 or not raw.endswith(b"\n"):raise ValueError("request size")
+        req=json.loads(raw)
+        candidate=req.get("operation") if isinstance(req,dict) else None
+        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS):op=candidate
+        data=handle(req)
+        result={"ok":True,"result":data}
+        outcome="ok"
+    except Exception:
+        result={"ok":False,"error":"refused or unavailable"}
+        outcome="denied"
+    # No tokens, paths from caller or exception details in the journal.
+    print("operation="+op+" result="+outcome,file=sys.stderr)
+    print(json.dumps(result,ensure_ascii=True,separators=(",",":")))
+
+if __name__=="__main__":main()

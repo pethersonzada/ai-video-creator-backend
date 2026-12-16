@@ -1,0 +1,29 @@
+[Unit]
+Description=AVC authenticated fixed broker connection
+[Service]
+Type=exec
+User=root
+Group=root
+EnvironmentFile=/etc/avc-auth0-mcp/environment
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/avc-auth0-mcp
+ExecStart=/opt/avc-auth0-mcp/venv/bin/python -B /opt/avc-auth0-mcp/broker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=avc-admin-broker
+StateDirectory=avc-admin-control
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+MemoryMax=96M
+CPUQuota=30%
+TasksMax=16
+RuntimeMaxSec=18
+TimeoutStopSec=2
