@@ -1,0 +1,9 @@
+[Unit]
+Description=Recover unfinished AVC adapter update after boot
+
+[Timer]
+OnBootSec=45s
+Unit=avc-mcp-adapter-recover.service
+
+[Install]
+WantedBy=timers.target
