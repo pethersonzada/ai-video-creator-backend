@@ -166,3 +166,8 @@ class V2Tests(unittest.TestCase):
         with patch.object(u,"ROOT",Path(__file__).resolve().parent),patch.object(u,"secure_read",side_effect=lambda p,n:p.read_bytes()),patch.object(u.subprocess,"run",side_effect=run):
             u.smoke(Path(__file__).with_name("admin_tools.py").read_bytes())
 if __name__=="__main__":unittest.main()
+
+# CI includes the standalone installer suite when the bootstrap is in the checkout.
+# The pinned on-host staging tree contains the runtime and its own regression suite.
+if Path(__file__).with_name("test_bootstrap_v2.py").is_file():
+    from test_bootstrap_v2 import Bootstrap

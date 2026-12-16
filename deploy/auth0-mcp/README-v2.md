@@ -1,7 +1,7 @@
 # AVC maintenance V2 · scope and operator review
 
 Candidate code a067089c2cc76b302c17dee6cb3e7c16501c9a68; base af132e3eb5cf6cb106f21f7111461d61108c0cd3.
-CI 49935582745 runs the 55 regression tests on Ubuntu 24.04 / Python 3.11. The operator installer runs them again under the AVC MCP account on the target. Standalone installer tests use a temporary tree and simulated services. These checks do not constitute independent review or live acceptance.
+CI 49935582745 runs the 55 regression tests on Ubuntu 24.04 / Python 3.11. The operator installer runs them again under the AVC MCP account on the target. The additional seven tests in the installer checkout use a temporary tree and simulated services. These checks do not constitute independent review or live acceptance.
 
 ## Trust boundary
 
