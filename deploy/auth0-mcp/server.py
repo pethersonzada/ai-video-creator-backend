@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse
 from policy import (HOST,RESOURCE,META,ISSUER,READ,PROBE,CLIENT,OWNER,JWKS,
                     verify_claims,authenticate,write_probe_at,SCOPES)
 import admin_tools
+import update_tools
 
 LOG=logging.getLogger("avc-mcp")
 LOG.setLevel(logging.INFO)
@@ -141,6 +142,7 @@ def register(name,fn,description,scope):
 PROBE_LOCK=asyncio.Lock()
 for n,(fn,desc,scope) in TOOLS.items():register(n,fn,desc,scope)
 admin_tools.register(mcp,SCOPE,TOKEN,STATE,OP_SLOTS)
+update_tools.register(mcp,SCOPE,TOKEN,OP_SLOTS)
 downstream=mcp.streamable_http_app()
 
 async def answer(scope,receive,send,status,data,headers=None):
