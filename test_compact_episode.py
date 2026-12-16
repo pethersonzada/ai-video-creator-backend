@@ -65,6 +65,7 @@ class CompactEpisodeTest(unittest.TestCase):
         self.assertTrue(seen[0]["response_format"]["json_schema"]["strict"])
         self.assertNotIn("lineIndex",seen[0]["response_format"]["json_schema"]["schema"]["properties"]["scenes"]["items"]["properties"]["shots"]["items"]["properties"])
         self.assertLessEqual(seen[0]["max_completion_tokens"],3072)
+        self.assertNotIn("índices de fala",seen[0]["messages"][0]["content"])
         self.assertEqual(sum(m["role"]=="system" for m in seen[0]["messages"]),1)
 
     def test_groq_strict_schema_closes_every_object_and_pins_prop_ids(self):

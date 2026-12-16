@@ -176,7 +176,7 @@ def payload(provider,model,messages,contract=VERSION,response_mode="strict"):
         schema=strict_episode_schema(messages,ordered=contract==ORDERED_DIRECTION)
         data["response_format"]={"type":"json_schema","json_schema":{"name":"episode_direction","strict":True,"schema":schema}}
         # Explicitly require null for optional nullable values; JSON mode previously allowed invented props.
-        note="\nModo estrito da API prevalece sobre a orientação de omitir campos opcionais: preencha todas as chaves. Use null nos campos anuláveis e listas vazias sem objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha somente objetos existentes. Preserve a ordem dos índices de fala."
+        note="\nModo estrito da API prevalece sobre a orientação de omitir campos opcionais: preencha todas as chaves. Use null nos campos anuláveis e listas vazias sem objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha somente objetos existentes. Preserve a ordem dos planos falados."
         if messages and messages[0]["role"]=="system":
             data["messages"]=[{**messages[0],"content":messages[0]["content"].rsplit(" Schema: ",1)[0]+note},*messages[1:]]
         else:
@@ -370,7 +370,7 @@ class Orchestrator:
                 if cancelled():raise Cancelled()
                 with client.stream("POST",URLS[p]+"/chat/completions",json=payload(p,m,messages,contract,response_mode)) as r:
                     if p=="groq" and contract==ORDERED_DIRECTION and response_mode=="strict" and r.status_code in (400,422):
-                        raise AIError("structured_output_unavailable",True,issues=("board.strict_request:value_error",))
+                        raise AIError("request_rejected",True,issues=("board.strict_request:value_error",))
                     self.check(r)
                     buf=bytearray()
                     for chunk in r.iter_bytes():
@@ -506,7 +506,7 @@ class Orchestrator:
             if last.code in semantic_codes or (substantive is None or substantive.code not in semantic_codes):
                 if last.code not in ("circuit_open","local_quota","provider_disabled","model_unavailable","structured_output_unavailable","trial_expired"):
                     substantive=last
-            if (contract==ORDERED_DIRECTION and provider=="groq" and last.code=="structured_output_unavailable"
+            if (contract==ORDERED_DIRECTION and provider=="groq" and last.code=="request_rejected" and "board.strict_request:value_error" in last.issues
                 and (provider,model) not in json_mode):
                 json_mode.add((provider,model))
                 retried.add((provider,model))
