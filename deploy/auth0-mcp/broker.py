@@ -5,6 +5,7 @@ from policy import authenticate, READ, OWNER
 from operations import READ_OPS,MUTATIONS,UNITS
 import release_selection as selection
 import release_control as release
+import adapter_update as updater
 
 STATE=pathlib.Path("/var/lib/avc-admin-control")
 BACKUPS=pathlib.Path("/var/backups/ai-video-creator")
@@ -62,7 +63,7 @@ def logs(audit=False):
             if audit:
                 m=re.search(r"\b(?:admin_operation|operation)=([a-z_]{1,48}) result=(ok|failed|denied|prepared|accepted)\b",msg)
                 if not m:continue
-                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"select_release","ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute"}:continue
+                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"select_release","ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute","update_adapter","rollback_adapter"}:continue
                 item.update(operation=m[1],result=m[2])
             else:
                 m=re.search(r"\b(job_failed|job_completed|job_started|job_interrupted|production_attempt_failed|queue_database_unavailable)\b",msg)
@@ -141,10 +142,10 @@ def read(op):
     if op=="mcp_update_status":
         root=pathlib.Path("/opt/avc-auth0-mcp")
         result={}
-        for name in ("server.py","policy.py","admin_tools.py","operations.py","broker.py","maintenance.sh"):
+        for name in ("server.py","policy.py","admin_tools.py","operations.py","broker.py","maintenance.sh","adapter_update.py","update_tools.py"):
             p=root/name
             if p.is_file() and not p.is_symlink() and p.stat().st_size<2000000:result[name]=hashlib.sha256(p.read_bytes()).hexdigest()
-        return {"source_sha256":result,"service":unit("avc-auth0-mcp.service"),"self_update_enabled":False}
+        return {"source_sha256":result,"service":unit("avc-auth0-mcp.service"),"self_update_enabled":True,"self_update_scope":"unprivileged_adapter_only","adapter_update":updater.status(),"update_service":unit(updater.UNIT)}
     if op=="docker_status":
         if not pathlib.Path("/var/run/docker.sock").exists() or not shutil.which("docker",path=ENV["PATH"]):return {"available":False}
         raw=run("/usr/bin/docker","ps","-a","--format","{{.State}}")
@@ -153,7 +154,20 @@ def read(op):
             x=x if x in ("running","exited","created","restarting","paused","dead","removing") else "other"
             states[x]=states.get(x,0)+1
         return {"available":True,"states":states}
-    if op=="operation_status":return {"operations":{k:unit(v) for k,v in UNITS.items()}}
+    if op=="operation_status":
+        result={"operations":{k:unit(v) for k,v in UNITS.items()}}
+        try:
+            raw=run("/usr/bin/journalctl","--no-pager","-n","50","-o","json","--output-fields=MESSAGE","-u",UNITS["deploy_backend"])
+            items=[]
+            for line in raw.splitlines():
+                try:
+                    entry=json.loads(line);msg=entry.get("MESSAGE","")
+                    match=re.fullmatch(r"Reviewed maintenance failed: (RuntimeError|CalledProcessError|TimeoutExpired|FileExistsError|PermissionError|FileNotFoundError|InterruptedError|ValueError|OSError)",msg)
+                    if match:items.append({"utc_epoch":int(entry.get("__REALTIME_TIMESTAMP","0"))//1000000,"failure_category":match[1]})
+                except (ValueError,TypeError):continue
+            result["deployment_diagnostics"]=items[-10:]
+        except Exception:result["deployment_diagnostics_unavailable"]=True
+        return result
     raise ValueError("unknown operation")
 
 def ticket(kind,op,confirmation=None):
@@ -189,6 +203,14 @@ def handle(req):
     if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest"}:raise ValueError("invalid request")
     scopes=authenticate(req["token"])
     op=req["operation"];kind=req["kind"]
+    if kind in ("prepare_adapter","execute_adapter"):
+        if not {READ,"infra:system"}<=scopes:raise ValueError("scope")
+        if kind=="prepare_adapter":
+            if op=="update_adapter" and set(req)=={"token","kind","operation","manifest"}:return updater.prepare(req["manifest"])
+            if op=="rollback_adapter" and set(req)=={"token","kind","operation"}:return updater.prepare(rollback=True)
+            raise ValueError("request")
+        if set(req)!={"token","kind","operation","confirmation"} or op not in ("update_adapter","rollback_adapter"):raise ValueError("request")
+        return updater.execute(op,req["confirmation"])
     if op=="select_release" and kind in ("prepare_selection","confirm_selection"):
         if not {READ,"infra:deploy"}<=scopes:raise ValueError("scope")
         if kind=="prepare_selection":
@@ -212,7 +234,7 @@ def main():
         if len(raw)>24576 or not raw.endswith(b"\n"):raise ValueError("request size")
         req=json.loads(raw)
         candidate=req.get("operation") if isinstance(req,dict) else None
-        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS)|{"select_release"}:op=candidate
+        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS)|{"select_release","update_adapter","rollback_adapter"}:op=candidate
         data=handle(req)
         result={"ok":True,"result":data}
         outcome="ok"
