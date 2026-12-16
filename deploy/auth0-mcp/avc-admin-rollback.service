@@ -1,0 +1,17 @@
+[Unit]
+Description=AVC reviewed maintenance rollback
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/avc-auth0-mcp
+ExecStart=/bin/bash /opt/avc-auth0-mcp/maintenance.sh rollback
+TimeoutStartSec=180
+TimeoutStopSec=20
+MemoryMax=96M
+CPUQuota=65%
+Nice=5
+TasksMax=40
+UMask=0077
+StandardOutput=journal
+StandardError=journal

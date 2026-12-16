@@ -45,7 +45,7 @@ def render_status():
 
 def logs(audit=False):
     args=["/usr/bin/journalctl","--no-pager","-n","100","-o","json"]
-    if audit:args+=["-u","avc-auth0-mcp.service","-t","avc-admin-broker"]
+    if audit:args+=["-t","avc-admin-broker","+", "-u","avc-auth0-mcp.service"]
     else:args+=["-u","ai-video-creator.service"]
     raw=run(*args)
     result=[]
@@ -128,7 +128,7 @@ def read(op):
     if op=="package_status":
         result={}
         for n in ("python3","postgresql","nginx","caddy","ffmpeg","git","docker.io","openssl","gnupg"):
-            try:result[n]=run("/usr/bin/dpkg-query","-W","-f=\${Version}",n)
+            try:result[n]=run("/usr/bin/dpkg-query","-W","-f=${Version}",n)
             except Exception:result[n]="not confirmed"
         return {"packages":result}
     if op=="security_status":return {"mcp":unit("avc-auth0-mcp.service"),"broker_socket":unit("avc-admin-broker.socket"),"no_arbitrary_shell":True}
