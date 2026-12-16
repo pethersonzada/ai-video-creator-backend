@@ -3,6 +3,7 @@ import fcntl, hashlib, json, os, pathlib, re, secrets, shutil, socket, sqlite3, 
 from urllib.parse import quote
 from policy import authenticate, READ, OWNER
 from operations import READ_OPS,MUTATIONS,UNITS
+import release_control as release
 
 STATE=pathlib.Path("/var/lib/avc-admin-control")
 BACKUPS=pathlib.Path("/var/backups/ai-video-creator")
@@ -160,18 +161,26 @@ def ticket(kind,op,confirmation=None):
         fcntl.flock(lock,fcntl.LOCK_EX)
         if kind=="prepare":
             phrase="CONFIRM "+op+" "+secrets.token_hex(8)
+            info=release.summary() if op in release.OPS else None
             record={"operation":op,"confirmation":phrase,"expires":int(time.time())+300}
+            if info:record["release_digest"]=info["plan_sha256"]
             tmp=STATE/"pending.new"
             tmp.write_text(json.dumps(record));os.replace(tmp,f)
             return {"operation":op,"effect":MUTATIONS[op][1],"confirmation":phrase,"expires_in_seconds":300,
-                    "requires_explicit_owner_approval":True}
+                    "requires_explicit_owner_approval":True,**({"reviewed_release":info} if info else {})}
         if not f.is_file():raise ValueError("no pending approval")
         record=json.loads(f.read_text())
         if record["operation"]!=op or record["expires"]<time.time() or not isinstance(confirmation,str) or not secrets.compare_digest(confirmation,record["confirmation"]):
             raise ValueError("invalid or expired approval")
+        if op in release.OPS:
+            if unit(UNITS[op]).get("ActiveState") not in ("inactive","failed"):raise ValueError("maintenance active")
+            release.stage_approval(STATE,op,record.get("release_digest"))
         f.unlink()
-        # A fixed, root-owned systemd unit does the maintenance asynchronously.
-        run("/usr/bin/systemctl","start","--no-block",UNITS[op])
+        # One-use approval is bound to the root-owned plan and checked again by the fixed unit.
+        try:run("/usr/bin/systemctl","start","--no-block",UNITS[op])
+        except Exception:
+            if op in release.OPS:release.approval_path(STATE,op).unlink(missing_ok=True)
+            raise
         return {"operation":op,"accepted":True,"completed":False,"unit":UNITS[op],"check":"operation_status"}
 
 def handle(req):

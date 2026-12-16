@@ -9,10 +9,10 @@ current=$(readlink -f /opt/ai-video-creator/current)
 [[ "$current" == /opt/ai-video-creator/* && -d "$current" ]]
 [[ "$(systemctl show -p User --value ai-video-creator)" == ai-video ]]
 [[ "$(readlink -f "$(systemctl show -p WorkingDirectory --value ai-video-creator)")" == "$current" ]]
-# The pinned deploy script has its own lock and idempotent queue safeguards.
-if [[ $op == deploy ]];then
- [[ "$(git hash-object /opt/avc-auth0-mcp/owner-strict-storyboard.sh)" == 11ffe751e84a4219b48d65126844ce045a70eda2 ]]
- exec /bin/bash /opt/avc-auth0-mcp/owner-strict-storyboard.sh --regenerate-latest
+# Root-reviewed release plan; the unit consumes a one-use broker approval.
+if [[ $op == deploy || $op == rollback ]];then
+ if [[ $op == deploy ]];then action=deploy_backend;else action=rollback_backend;fi
+ exec /opt/avc-auth0-mcp/venv/bin/python -B /opt/avc-auth0-mcp/release_control.py "$action"
 fi
 exec 9>/run/lock/ai-video-ops.lock
 flock -n 9 || { echo "Maintenance busy";exit 1; }
@@ -55,45 +55,6 @@ case "$op" in
   name=ai_video-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 4).gpg
   mv -T "$tmp/ai_video.gpg" "$dest/$name"
   echo "Encrypted backup created; archive catalog checked. Restore not tested."
-  ;;
- rollback)
-  systemctl is-active --quiet ai-video-creator
-  idle || { echo "Active jobs; refused";exit 1; }
-  [[ "$(git hash-object "$current/ai_multi.py")" == 6da3e59d9ae56fce0b8d8b83ef7ad332fdfe6b83 ]]
-  [[ "$(git hash-object "$current/production.py")" == 72e3472fd2c482a7935fd4294a972c8804658d4b ]]
-  prior=
-  for f in /var/backups/ai-video-creator/strict-storyboard.*/ai_multi.py;do
-   [[ -f "$f" && ! -L "$f" && $(stat -c %u "$(dirname "$f")") == 0 ]] || continue
-   if [[ "$(git hash-object "$f")" == 9fbfddc096ddac05d024f2316e142e5557b17e59 ]];then prior=$f;break;fi
-  done
-  [[ -n "$prior" ]] || { echo "Exact rollback backup unavailable";exit 1; }
-  save=$(mktemp -d /var/backups/ai-video-creator/mcp-rollback.XXXXXX)
-  cp -a "$current/ai_multi.py" "$save/"
-  changed=0
-  recover(){
-   rc=$?
-   if ((changed));then
-    systemctl stop ai-video-creator || true
-    cp -a "$save/ai_multi.py" "$current/ai_multi.py" || rc=1
-    systemctl start ai-video-creator || rc=1
-    ready || rc=1
-   fi
-   exit "$rc"
-  }
-  trap recover EXIT
-  idle
-  changed=1
-  systemctl stop ai-video-creator
-  idle
-  stage=$(mktemp --tmpdir="$current" .avc-rollback.XXXXXX)
-  cat "$prior" > "$stage"
-  chown --reference="$current/ai_multi.py" "$stage"
-  chmod --reference="$current/ai_multi.py" "$stage"
-  mv -T "$stage" "$current/ai_multi.py"
-  systemctl start ai-video-creator
-  ready
-  changed=0
-  echo "Source rollback confirmed; database and jobs retained"
   ;;
  *) exit 2;;
 esac

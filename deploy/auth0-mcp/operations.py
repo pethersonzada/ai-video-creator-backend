@@ -17,8 +17,8 @@ READ_OPS={
 MUTATIONS={
  "restart_service":("infra:services","Restart only ai-video-creator; refuse active queue."),
  "create_backup":("infra:backup","Create a local encrypted PostgreSQL backup; verify catalog, not restore."),
- "deploy_backend":("infra:deploy","Deploy only reviewed strict-storyboard candidate and regenerate once if eligible."),
- "rollback_backend":("infra:deploy","Restore only previous ai_multi.py revision if exact deployed candidate matches; no database rollback."),
+ "deploy_backend":("infra:deploy","Deploy only the root-reviewed manifest pinned to an approved CI run; encrypted backup, source rollback, no automatic generation."),
+ "rollback_backend":("infra:deploy","Restore only the exact reviewed source backup; preserve database and jobs."),
 }
 UNITS={
  "restart_service":"avc-admin-restart.service",

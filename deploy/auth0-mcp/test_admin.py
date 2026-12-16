@@ -36,13 +36,14 @@ class AdminTest(unittest.TestCase):
                 with self.assertRaises(ValueError):b.handle(req)
             run.assert_not_called()
     def test_confirmation_one_use_and_exact_operation(self):
-        with tempfile.TemporaryDirectory() as td,patch.object(b,"STATE",Path(td)),patch.object(b,"run",return_value="") as run:
+        with tempfile.TemporaryDirectory() as td,patch.object(b,"STATE",Path(td)),patch.object(b,"run",return_value="") as run,patch.object(b,"unit",return_value={"ActiveState":"inactive"}),patch.object(b.release,"summary",return_value={"plan_sha256":"fixture"}),patch.object(b.release,"stage_approval") as staged:
             t=b.ticket("prepare","deploy_backend")
             with self.assertRaises(ValueError):b.ticket("execute","create_backup",t["confirmation"])
             with self.assertRaises(ValueError):b.ticket("execute","deploy_backend","wrong")
             self.assertTrue(b.ticket("execute","deploy_backend",t["confirmation"])["accepted"])
             with self.assertRaises(ValueError):b.ticket("execute","deploy_backend",t["confirmation"])
             run.assert_called_once_with("/usr/bin/systemctl","start","--no-block","avc-admin-deploy.service")
+            staged.assert_called_once_with(Path(td),"deploy_backend","fixture")
     def test_expired_confirmation(self):
         with tempfile.TemporaryDirectory() as td,patch.object(b,"STATE",Path(td)),patch.object(b,"run") as run:
             with patch.object(b.time,"time",return_value=1000):t=b.ticket("prepare","restart_service")
