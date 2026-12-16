@@ -3,7 +3,9 @@
 set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 && $(hostname) == instance-hunter-amd-84a37a26 ]] || { echo "Host/privilege mismatch";exit 1; }
-[[ ( $# == 1 && $1 == --preflight ) || ( $# == 3 && $1 == --install ) ]] || exit 2
+[[ ( $# == 1 && $1 == --preflight ) || ( $# == 3 && ( $1 == --install || $1 == --resume-permissions ) ) ]] || exit 2
+resume=0
+if [[ $1 == --resume-permissions ]];then resume=1;fi
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 cd /tmp
 dest=/opt/avc-auth0-mcp
@@ -22,7 +24,7 @@ ss -ltnH | awk '{print $4}' | sort -u
 if [[ -f $conf/installed ]];then
   systemctl is-active --quiet "$service"
   systemctl is-active --quiet avc-admin-broker.socket
-  if [[ $1 == --install ]];then
+  if [[ $1 != --preflight ]];then
     grep -Fxq "AVC_AUTH0_CLIENT_ID=$2" "$conf/environment"
     grep -Fxq "AVC_AUTH0_OWNER_SUB=$3" "$conf/environment"
   fi
@@ -57,10 +59,15 @@ flock -n 9 || { echo "AVC maintenance busy";exit 1; }
 [[ $(awk '/MemAvailable:/ {print $2}' /proc/meminfo) -ge 180000 ]] || { echo "Low available RAM; no changes";exit 1; }
 [[ $(df -Pk /opt | awk 'END {print $4}') -ge 1048576 ]] || { echo "Low disk space; no changes";exit 1; }
 if ss -ltnH | awk '{print $4}' | grep -Eq ':8093$';then echo "Port 8093 already occupied";exit 1;fi
-for p in "$dest" "$conf" /etc/systemd/system/avc-auth0-mcp.service /etc/systemd/system/avc-admin-broker.socket /etc/systemd/system/avc-admin-broker@.service /etc/systemd/system/avc-admin-restart.service /etc/systemd/system/avc-admin-backup.service /etc/systemd/system/avc-admin-deploy.service /etc/systemd/system/avc-admin-rollback.service /run/avc-admin-broker.sock /var/lib/avc-admin-control /var/lib/avc-auth0-mcp /var/backups/avc-auth0-mcp;do
+for p in /etc/systemd/system/avc-auth0-mcp.service /etc/systemd/system/avc-admin-broker.socket /etc/systemd/system/avc-admin-broker@.service /etc/systemd/system/avc-admin-restart.service /etc/systemd/system/avc-admin-backup.service /etc/systemd/system/avc-admin-deploy.service /etc/systemd/system/avc-admin-rollback.service /run/avc-admin-broker.sock /var/lib/avc-admin-control /var/lib/avc-auth0-mcp;do
   [[ ! -e $p && ! -L $p ]] || { echo "Existing/partial install: $p; review required";exit 1; }
 done
-! id "$service" >/dev/null 2>&1
+if ((resume==0));then
+ for p in "$dest" "$conf" /var/backups/avc-auth0-mcp;do
+  [[ ! -e "$p" && ! -L "$p" ]] || { echo "Partial install; use reviewed recovery only";exit 1; }
+ done
+ ! id "$service" >/dev/null 2>&1
+fi
 for c in python3 curl runuser systemctl git openssl "$proxy";do command -v "$c" >/dev/null;done
 # Public configuration identifiers, not a client secret.
 client=$2
@@ -120,14 +127,40 @@ snapshot(){
  done
 }
 snapshot before > "$tmp/routes.before"
-install -d -m 0700 /var/backups/avc-auth0-mcp
-cp -a "$site" /var/backups/avc-auth0-mcp/site.before
-printf '%s\n' "$site" > /var/backups/avc-auth0-mcp/site.path
+if ((resume));then
+ # Resume only the exact known checkpoint before systemd or proxy changes.
+ for p in "$dest" "$dest/venv" "$conf" /var/backups/avc-auth0-mcp;do
+  [[ -d "$p" && ! -L "$p" && $(stat -c %u "$p") == 0 ]]
+ done
+ [[ "$(cat /var/backups/avc-auth0-mcp/site.path)" == "$site" ]]
+ [[ "$(cat /var/backups/avc-auth0-mcp/proxy.name)" == "$proxy" ]]
+ cmp -s "$site" /var/backups/avc-auth0-mcp/site.before
+ [[ "$(getent passwd "$service" | cut -d: -f6,7)" == /nonexistent:/usr/sbin/nologin ]]
+ [[ "$(id -gn "$service")" == "$service" && "$(id -Gn "$service")" == "$service" ]]
+ [[ "$(stat -c '%a:%u' "$conf/environment")" == 600:0 && ! -L "$conf/environment" ]]
+ [[ "$(stat -c '%a:%u' "$conf/backup-passphrase")" == 600:0 && ! -L "$conf/backup-passphrase" ]]
+ grep -Fxq "AVC_AUTH0_CLIENT_ID=$client" "$conf/environment"
+ grep -Fxq "AVC_AUTH0_OWNER_SUB=$owner" "$conf/environment"
+ [[ $(wc -l < "$conf/environment") == 2 ]]
+ for f in server.py policy.py admin_tools.py operations.py broker.py test_policy.py test_server.py requirements.txt patch_nginx.py test_nginx.py patch_caddy.py test_admin.py maintenance.sh;do
+  [[ -f "$dest/$f" && ! -L "$dest/$f" && $(stat -c %u "$dest/$f") == 0 ]]
+  cmp -s "$src/$f" "$dest/$f"
+ done
+ [[ ! -L "$dest/owner-strict-storyboard.sh" && $(git hash-object "$dest/owner-strict-storyboard.sh") == 11ffe751e84a4219b48d65126844ce045a70eda2 ]]
+ cmp -s "$src/nginx-mcp.conf" "$conf/nginx-mcp.conf"
+ [[ -z "$(find "$dest/venv" ! -user root -print -quit)" ]]
+ echo "PASS: partial checkpoint verified; reuse existing files, dependencies and backup key."
+else
+ install -d -m 0700 /var/backups/avc-auth0-mcp
+ cp -a "$site" /var/backups/avc-auth0-mcp/site.before
+ printf '%s\n' "$site" > /var/backups/avc-auth0-mcp/site.path
+fi
 if [[ $proxy == nginx ]];then
  [[ "$(python3 -I "$src/patch_nginx.py" --stage "$tmp/site.after")" == "$site" ]]
 else
  python3 -I "$src/patch_caddy.py" --stage "$site" "$tmp/site.after"
 fi
+if ((resume==0));then
 printf "%s\n" "$proxy" > /var/backups/avc-auth0-mcp/proxy.name
 useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$service"
 install -d -m 0755 "$dest"
@@ -146,7 +179,13 @@ install -d -o "$service" -g "$service" -m 0755 "$dest/venv"
 runuser -u "$service" -- python3 -m venv "$dest/venv"
 runuser -u "$service" -- "$dest/venv/bin/pip" --isolated install --no-cache-dir --only-binary=:all: -r "$dest/requirements.txt"
 chown -R root:root "$dest/venv"
-chmod -R go-w "$dest/venv"
+fi
+# The installer umask is intentionally 077 for secrets. The isolated venv
+# contains only public packages; root-owned executables and directories must
+# be readable/traversable by the service user after ownership transfer.
+find "$dest/venv" -type d -exec chmod a+rx,go-w {} +
+find "$dest/venv" -type f -exec chmod a+rX,go-w {} +
+runuser -u "$service" -- "$dest/venv/bin/python" -m pip check
 runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_policy.py"
 runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_server.py"
 runuser -u "$service" -- "$dest/venv/bin/python" -B "$dest/test_nginx.py"
