@@ -113,6 +113,8 @@ def smoke(candidate):
         # Only immutable helper modules from the installed runtime.
         for n in ("operations.py",):
             (d/n).write_bytes(secure_read(ROOT/n,MAX))
+        for module in d.glob("*.py"):
+            module.chmod(0o644)
         code="import admin_tools as a; from operations import READ_OPS; assert callable(a.register) and set(READ_OPS)<=set(a.TOOL_NAMES); assert set(('prepare_operation','execute_operation','prepare_release','confirm_release','file_read','file_write','workspace_list','auth_scopes'))<=set(a.TOOL_NAMES)"
         p=subprocess.run(["/usr/sbin/runuser","-u","avc-auth0-mcp","--","/usr/bin/env","-i","HOME=/nonexistent","PATH=/usr/bin:/bin","PYTHONDONTWRITEBYTECODE=1",str(ROOT/"venv/bin/python"),"-B","-c",code],cwd=d,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=ENV,timeout=20)
         require(p.returncode==0,"Adapter import contract failed")

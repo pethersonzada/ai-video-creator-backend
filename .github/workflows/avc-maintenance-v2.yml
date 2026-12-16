@@ -1,0 +1,17 @@
+name: AVC maintenance regression
+on:
+  push:
+    branches: [infra/mcp-maintenance-v2]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r deploy/auth0-mcp/requirements.txt
+      - run: python -B -m unittest -v test_adapter_update test_release_control test_admin test_policy test_server test_nginx
+        working-directory: deploy/auth0-mcp

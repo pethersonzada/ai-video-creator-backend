@@ -83,4 +83,21 @@ class UpdateTests(unittest.TestCase):
         with patch.object(b,"unit",return_value={"ActiveState":"failed"}),patch.object(b,"run",return_value=raw):
             out=b.read("operation_status")
         self.assertEqual(out["deployment_diagnostics"],[{"utc_epoch":1,"failure_category":"CalledProcessError"}])
+class SmokePermissionsTests(unittest.TestCase):
+    def test_private_umask_staging_is_readable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            (root/"operations.py").write_bytes(b"# helper")
+            def inspect(args, **kwargs):
+                d=kwargs["cwd"]
+                for name in ("admin_tools.py","operations.py"):
+                    self.assertEqual((d/name).stat().st_mode & 0o777,0o644)
+                return type("Result",(),{"returncode":0})()
+            prior=os.umask(0o077)
+            try:
+                with patch.object(u,"ROOT",root),patch.object(u,"secure_read",side_effect=lambda p,limit:p.read_bytes()),patch.object(u.subprocess,"run",side_effect=inspect):
+                    u.smoke(b"# candidate")
+            finally:
+                os.umask(prior)
 if __name__=="__main__":unittest.main()
+
