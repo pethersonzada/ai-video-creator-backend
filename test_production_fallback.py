@@ -89,3 +89,8 @@ class ProductionFallbackTest(unittest.TestCase):
         free_catalog({"id":m,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["response_format"]},m,CINEMA)
         self.assertEqual(payload("openrouter",m,[],CINEMA)["provider"]["max_price"]["completion"],0)
         with self.assertRaises(AIError):free_catalog({"id":m,"pricing":{"prompt":"0","completion":"0.0001"},"supported_parameters":["response_format"]},m,CINEMA)
+
+    def test_original_semantic_error_survives_rejected_request_and_rate_limit(self):
+        self.runner.call.side_effect=[AIError("production_contract_invalid",True,issues=("board.plan_camera:value_error",)),AIError("request_rejected"),AIError("rate_limit")]
+        with self.assertRaisesRegex(AIError,"production_contract_invalid"):self.generate()
+        self.assertEqual(3,self.runner.call.call_count)

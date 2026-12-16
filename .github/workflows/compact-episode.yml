@@ -1,7 +1,7 @@
 name: Compact episode direction regression
 on:
   push:
-    branches: [fix/avc-compact-storyboard]
+    branches: [fix/avc-compact-storyboard, fix/avc-ordered-direction]
     paths-ignore: ['docs/**']
 permissions:
   contents: read

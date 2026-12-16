@@ -16,8 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, SecretStr
 from psycopg.types.json import Jsonb
 from providers import Cancelled
 from cinema_direction import DirectionBoard
-from production import (IDEA, SERIES, EPISODE_DIRECTION, Idea, Outline, EpisodeDirection, Request as ProductionRequest,
-                        prompts, compact_episode_prompts, compile_episode_direction, assert_outline, assert_episode, assert_scene)
+from production import (IDEA, SERIES, EPISODE_DIRECTION, ORDERED_DIRECTION, Idea, Outline, EpisodeDirection, OrderedDirection, Request as ProductionRequest,
+                        prompts, compact_episode_prompts, compile_episode_direction, compile_ordered_direction, assert_outline, assert_episode, assert_scene)
 
 log=logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ def parse_board(raw,contract=VERSION):
         if contract==IDEA:return Idea.model_validate(data).model_dump()
         if contract==SERIES:return Outline.model_validate(data).model_dump()
         if contract==EPISODE_DIRECTION:return EpisodeDirection.model_validate(data).model_dump(exclude_none=True)
+        if contract==ORDERED_DIRECTION:return OrderedDirection.model_validate(data).model_dump(exclude_none=True)
         if contract==CINEMA:
             return DirectionBoard.model_validate(data).model_dump(exclude_none=True)
         b=Board.model_validate(data)
@@ -88,7 +89,7 @@ def parse_board(raw,contract=VERSION):
         return b.model_dump()
     except ValidationError as exc:
         # Only field names and error types; never include user/provider text.
-        schema={IDEA:Idea,SERIES:Outline,CINEMA:DirectionBoard,EPISODE_DIRECTION:EpisodeDirection}.get(contract,Board).model_json_schema()
+        schema={IDEA:Idea,SERIES:Outline,CINEMA:DirectionBoard,EPISODE_DIRECTION:EpisodeDirection,ORDERED_DIRECTION:OrderedDirection}.get(contract,Board).model_json_schema()
         known=set(schema.get("properties",{}))
         for model_schema in schema.get("$defs",{}).values():known.update(model_schema.get("properties",{}))
         semantic={"cast","scene","identities","camera","radio","speaker","silence","spoken line","lighting transition","display","actor continuity","look target","grip"}
@@ -96,7 +97,7 @@ def parse_board(raw,contract=VERSION):
         for e in exc.errors(include_input=False,include_url=False)[:8]:
             loc=".".join(str(p) if type(p) is int or p in known else "field" for p in e["loc"]) or "board"
             reason=str(e.get("ctx",{}).get("error",""))
-            issues.append(loc+":"+e["type"]+(":"+reason if reason in semantic else ""))
+            issues.append(loc+("."+reason.replace(" ","_") if reason in semantic else "")+":"+e["type"])
         issues=tuple(issues)
         raise AIError("invalid_storyboard",True,issues=issues) from None
     except (ValueError,TypeError,RecursionError):
@@ -120,13 +121,13 @@ def free_catalog(row,model,contract=VERSION):
         if not all(k in prices for k in ("prompt","completion")) or any(Decimal(str(x))!=0 for x in prices.values()):raise ValueError()
     except Exception:raise AIError("price_not_zero") from None
     parameters=row.get("supported_parameters",[])
-    accepts_json="structured_outputs" in parameters or (contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION) and "response_format" in parameters)
+    accepts_json="structured_outputs" in parameters or (contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION,ORDERED_DIRECTION) and "response_format" in parameters)
     if not accepts_json:raise AIError("structured_output_unavailable")
 
-def strict_episode_schema(messages):
+def strict_episode_schema(messages,ordered=False):
     """Groq strict subset: closed objects, all fields required, nullable unions.
     The full Pydantic contract still validates bounds and cross-field rules."""
-    raw=EpisodeDirection.model_json_schema()
+    raw=(OrderedDirection if ordered else EpisodeDirection).model_json_schema()
     defs=raw.get("$defs",{})
     def convert(node):
         if "$ref" in node:
@@ -151,32 +152,37 @@ def strict_episode_schema(messages):
             if not 1<=cast_count<=4 or not 1<=line_count<=25:continue
         except (ValueError,TypeError,KeyError):continue
         shot=schema["properties"]["scenes"]["items"]["properties"]["shots"]["items"]["properties"]
-        shot["lineIndex"]["enum"]=list(range(-1,line_count))
+        if not ordered:shot["lineIndex"]["enum"]=list(range(-1,line_count))
         shot["speakerIndex"]["enum"]=list(range(-1,cast_count))
         shot["actors"]["items"]["properties"]["index"]["enum"]=list(range(cast_count))
         break
     return schema
 
-def payload(provider,model,messages,contract=VERSION):
+def payload(provider,model,messages,contract=VERSION,response_mode="strict"):
     guard_model(provider,model)
     # Strict response schema is supported by the reviewed GPT-OSS candidates; reject unsupported endpoints.
     data={"model":model,"messages":messages,"temperature":0.4,"max_completion_tokens":4096,
           "response_format":{"type":"json_schema","json_schema":{"name":"storyboard","strict":True,"schema":Board.model_json_schema()}}}
-    if contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION):
+    if contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION,ORDERED_DIRECTION):
         data["response_format"]={"type":"json_object"}
         data["max_completion_tokens"]=8192
-    if provider=="groq" and contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION):
+    if provider=="groq" and contract in (CINEMA,IDEA,SERIES,EPISODE_DIRECTION,ORDERED_DIRECTION):
         # Keep reasoning from exhausting the bounded JSON output.
         data["reasoning_effort"]="low"
-    if provider=="groq" and contract==EPISODE_DIRECTION:
-        schema=strict_episode_schema(messages)
+    if provider=="groq" and contract==ORDERED_DIRECTION:
+        # Leave headroom under the published free-plan 8k combined TPM.
+        data["max_completion_tokens"]=3072
+    if provider=="groq" and contract in (EPISODE_DIRECTION,ORDERED_DIRECTION) and response_mode=="strict":
+        schema=strict_episode_schema(messages,ordered=contract==ORDERED_DIRECTION)
         data["response_format"]={"type":"json_schema","json_schema":{"name":"episode_direction","strict":True,"schema":schema}}
         # Explicitly require null for optional nullable values; JSON mode previously allowed invented props.
         note="\nModo estrito da API prevalece sobre a orientação de omitir campos opcionais: preencha todas as chaves. Use null nos campos anuláveis e listas vazias sem objetos ou sons. IDs são literais do catálogo, nunca traduções: phone é celular, roomdoor é porta de ambiente, table é mesa. Escolha somente objetos existentes. Preserve a ordem dos índices de fala."
         if messages and messages[0]["role"]=="system":
-            data["messages"]=[{**messages[0],"content":messages[0]["content"]+note},*messages[1:]]
+            data["messages"]=[{**messages[0],"content":messages[0]["content"].rsplit(" Schema: ",1)[0]+note},*messages[1:]]
         else:
             data["messages"]=[{"role":"system","content":note},*messages]
+    if contract==ORDERED_DIRECTION and provider!="groq":
+        data["max_completion_tokens"]=4096
     if provider=="openrouter":
         data["max_tokens"]=data.pop("max_completion_tokens")
         data["provider"]={"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":0,"completion":0,"request":0}}
@@ -346,7 +352,7 @@ class Store:
 class Orchestrator:
     id="multi"
     def __init__(self,store,transport=None):self.store=store;self.transport=transport
-    def call(self,p,m,stage,messages,cancelled,cache=True,contract=VERSION):
+    def call(self,p,m,stage,messages,cancelled,cache=True,contract=VERSION,response_mode="strict",validate=None):
         if cancelled():raise Cancelled()
         key=hashlib.sha256(json.dumps([contract,p,m,stage,messages],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         # Configuration/quotas are checked before paid-network access; cached content is never a network call.
@@ -362,7 +368,9 @@ class Orchestrator:
                     model=next((x for x in r.json()["data"] if x.get("id")==m),{})
                     free_catalog(model,m,contract)
                 if cancelled():raise Cancelled()
-                with client.stream("POST",URLS[p]+"/chat/completions",json=payload(p,m,messages,contract)) as r:
+                with client.stream("POST",URLS[p]+"/chat/completions",json=payload(p,m,messages,contract,response_mode)) as r:
+                    if p=="groq" and contract==ORDERED_DIRECTION and response_mode=="strict" and r.status_code in (400,422):
+                        raise AIError("structured_output_unavailable",True,issues=("board.strict_request:value_error",))
                     self.check(r)
                     buf=bytearray()
                     for chunk in r.iter_bytes():
@@ -381,6 +389,7 @@ class Orchestrator:
                     raise AIError("incomplete_output",True,issues=("finish_reason:"+reason,))
                 if secret in choice['message']['content']:raise AIError('credential_echo_blocked')
                 board=parse_board(choice["message"]["content"],contract)
+                if validate is not None:validate(board)
                 if cancelled():raise Cancelled()
                 if cache:self.store.cache(key,board)
                 status="ok";return board,False
@@ -407,7 +416,7 @@ class Orchestrator:
         if code!=200:raise AIError("request_rejected")
     def generate_production(self, request, cancelled):
         req=ProductionRequest.model_validate(request["production"])
-        contract={"idea":IDEA,"outline":SERIES,"episode":EPISODE_DIRECTION,"scene":CINEMA}[req.operation]
+        contract={"idea":IDEA,"outline":SERIES,"episode":ORDERED_DIRECTION,"scene":CINEMA}[req.operation]
         # No cached surprises; each explicit request consumes at most three reviewed calls.
         candidates=self.store.candidates()
         if req.target!='auto':candidates=[(p,m) for p,m in candidates if p==req.target]
@@ -432,11 +441,26 @@ class Orchestrator:
             pending = candidates[:1]
         attempts = 0
         try:
-            messages = compact_episode_prompts(req) if req.operation=="episode" else prompts(req)
+            messages = compact_episode_prompts(req,ordered=True) if req.operation=="episode" else prompts(req)
         except ValueError:
             raise AIError("production_contract_invalid",False,issues=("episode_script_not_filmable",)) from None
         repair = {}
         substantive = None
+        json_mode=set()
+        semantic_codes={"invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json"}
+        def validate_result(data):
+            try:
+                if req.operation=="outline":assert_outline(Outline.model_validate(data),req)
+                if req.operation=="episode":compile_ordered_direction(OrderedDirection.model_validate(data),req)
+                if req.operation=="scene":assert_scene(DirectionBoard.model_validate(data),req)
+            except (ValueError,ValidationError) as exc:
+                known={"canonical_continuity","episode_script_changed","source_script_changed","production_options","world","other_scenes_changed","episode_metadata_changed","scene_script_changed","episode_script_not_filmable","plan_actor_index","plan_speaker","plan_silence","plan_line_index","plan_camera","plan_line_order","plan_line_count","display","cast","camera","identities","speaker","silence","actor continuity","spoken line"}
+                reason=str(exc) if type(exc) is ValueError and str(exc) in known else "contract"
+                if isinstance(exc,ValidationError):
+                    for e in exc.errors(include_input=False,include_url=False)[:8]:
+                        candidate=str(e.get("ctx",{}).get("error",""))
+                        if candidate in known:reason=candidate;break
+                raise AIError("production_contract_invalid",True,issues=("board."+reason.replace(" ","_")+":value_error",)) from None
 
         while attempts < attempt_limit and (pending or retry):
             if cancelled():
@@ -455,13 +479,11 @@ class Orchestrator:
             try:
                 hint=repair.get((provider,model))
                 attempt_messages=messages if not hint else [*messages,{"role":"user","content":"A resposta anterior violou o contrato. Gere novamente o JSON completo conforme o schema solicitado. Corrija: "+hint}]
-                data, _ = self.call(provider, model, "production-" + req.operation, attempt_messages, cancelled, False, contract)
-                if req.operation == "outline":
-                    assert_outline(Outline.model_validate(data), req)
-                if req.operation == "episode":
-                    data=compile_episode_direction(EpisodeDirection.model_validate(data),req).model_dump(exclude_none=True)
-                if req.operation == "scene":
-                    assert_scene(DirectionBoard.model_validate(data), req)
+                data, _ = self.call(provider, model, "production-" + req.operation, attempt_messages, cancelled, False, contract,
+                    response_mode="json" if (provider,model) in json_mode else "strict",validate=validate_result)
+                validate_result(data)
+                if req.operation=="episode":
+                    data=compile_ordered_direction(OrderedDirection.model_validate(data),req).model_dump(exclude_none=True)
                 return {
                     "production": data, "operation": req.operation, "provider": provider,
                     "model": model, "budget_usd": 0,
@@ -481,9 +503,15 @@ class Orchestrator:
             if cancelled():
                 raise Cancelled()
             log.warning("production_attempt_failed provider=%s model=%s stage=%s code=%s issues=%s",provider,model,req.operation,last.code,",".join(last.issues)[:1000])
-            if last.code not in ("circuit_open","local_quota","provider_disabled","model_unavailable","structured_output_unavailable","trial_expired"):
-                if not (last.code=="rate_limit" and substantive and substantive.code in ("invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json")):
+            if last.code in semantic_codes or (substantive is None or substantive.code not in semantic_codes):
+                if last.code not in ("circuit_open","local_quota","provider_disabled","model_unavailable","structured_output_unavailable","trial_expired"):
                     substantive=last
+            if (contract==ORDERED_DIRECTION and provider=="groq" and last.code=="structured_output_unavailable"
+                and (provider,model) not in json_mode):
+                json_mode.add((provider,model))
+                retried.add((provider,model))
+                pending.insert(0,(provider,model))
+                continue
             if last.code in ("invalid_storyboard","production_contract_invalid","invalid_provider_response","incomplete_output","invalid_json") and (provider,model) not in retried:
                 retried.add((provider,model))
                 repair[(provider,model)]=", ".join(last.issues)[:1000] or last.code
