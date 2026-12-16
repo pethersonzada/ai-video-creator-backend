@@ -87,7 +87,7 @@ class SmokePermissionsTests(unittest.TestCase):
     def test_private_umask_staging_is_readable(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            (root/"operations.py").write_bytes(b"# helper")
+            for n in ("operations.py","maintenance_v2.py","release_control.py"):(root/n).write_bytes(b"# helper")
             def inspect(args, **kwargs):
                 d=kwargs["cwd"]
                 for name in ("admin_tools.py","operations.py"):
@@ -99,5 +99,70 @@ class SmokePermissionsTests(unittest.TestCase):
                     u.smoke(b"# candidate")
             finally:
                 os.umask(prior)
-if __name__=="__main__":unittest.main()
 
+import maintenance_v2 as v
+from unittest.mock import Mock
+class V2Tests(unittest.TestCase):
+    def test_inventory(self):
+        import server,policy
+        names=set(server.TOOLS)|set(server.admin_tools.TOOL_NAMES)|set(server.update_tools.TOOL_NAMES)
+        self.assertEqual(len(names),32+len(v.SCOPES)+2)
+        self.assertEqual(len(policy.SCOPES),11)
+        self.assertTrue(set(v.SCOPES.values())<=policy.SCOPES)
+        self.assertTrue({"infra:"+x for x in v.ROLES.values()}<=policy.SCOPES)
+    def test_db_only_fixed(self):
+        for name in v.QUERIES:
+            db=Mock(return_value=[])
+            self.assertEqual(v.read(name,None,db,None),{"rows":[]})
+            db.assert_called_once_with(v.QUERIES[name])
+        with self.assertRaises(ValueError):v.read("sql",None,None,None)
+    def test_redaction(self):
+        run=Mock(return_value='{"MESSAGE":"RuntimeError: secret-token"}')
+        out=v.read("incident_summary",run,None,None)
+        self.assertNotIn("secret-token",str(out));self.assertIn("RuntimeError",str(out))
+        self.assertNotIn("private",str(v.read("process_summary",Mock(return_value="2 8 1.0 private"),None,None)))
+    def test_exports(self):
+        with tempfile.TemporaryDirectory() as t:
+            d=Path(t);(d/"private.mp4").write_bytes(b"abc")
+            (d/"link.mp4").symlink_to(d/"private.mp4")
+            x=v.inventory(d,(".mp4",))
+            self.assertEqual(len(x["files"]),1);self.assertNotIn("private",str(x))
+    def test_ci(self):
+        r=dict(head_sha="a"*40,head_branch="infra/mcp-maintenance-v2",event="push",head_repository={"full_name":u.REPO},status="completed",conclusion="success",path=u.WORKFLOW,id=2)
+        jobs={"total_count":1,"jobs":[{"name":"regression","conclusion":"success"}]}
+        with patch.object(u,"WORKFLOW_SHA",u.digest(b"wf")),patch.object(u,"fetch",side_effect=[json.dumps({"workflow_runs":[r]}),b"wf",json.dumps(jobs)]):
+            self.assertEqual(u.verify_ci("a"*40),2)
+        for bad in ({"head_sha":"b"*40},{"conclusion":"failure"},{"event":"pull_request"},{"head_repository":{"full_name":"fork"}}):
+            with patch.object(u,"fetch",return_value=json.dumps({"workflow_runs":[{**r,**bad}]})),self.assertRaises(RuntimeError):u.verify_ci("a"*40)
+        with patch.object(u,"fetch",side_effect=[json.dumps({"workflow_runs":[r]}),b"altered"]),self.assertRaises(RuntimeError):u.verify_ci("a"*40)
+    def test_scopes(self):
+        for op,scope in {**v.SCOPES,**v.ROLES}.items():
+            with patch.object(b,"authenticate",return_value={"infra:read"}),self.assertRaises(ValueError):
+                b.handle(dict(token="fixture",kind="read" if op in v.SCOPES else "review_prepare",operation=op))
+    def test_reviewed(self):
+        with tempfile.TemporaryDirectory() as t,patch.object(v,"CONTROL",Path(t)),patch.object(v,"plan",return_value={"unit":"unit","expires":int(time.time())+60}) as plan,patch.object(v.release,"secure_read",side_effect=lambda p,n:p.read_bytes()):
+            scopes={"infra:read","infra:restore"};run=Mock(return_value="inactive")
+            q=dict(token="fixture",kind="review_prepare",operation="restore_production")
+            with self.assertRaises(ValueError):v.reviewed({**q,"command":"cmd"},scopes,run)
+            r=v.reviewed(q,scopes,run)
+            e={**q,"kind":"review_execute","confirmation":r["confirmation"]}
+            with self.assertRaises(ValueError):v.reviewed({**e,"confirmation":"invalid"},scopes,run)
+            run.assert_not_called()
+            self.assertTrue(v.reviewed(e,scopes,run)["accepted"])
+            with self.assertRaises(FileNotFoundError):v.reviewed(e,scopes,run)
+            run.assert_called_with("/usr/bin/systemctl","start","--no-block","unit")
+    def test_role_absent(self):
+        with self.assertRaises(ValueError):v.plan("../../bad",None)
+        with patch.object(v,"TRUST",Path("/nonexistent-v2-fixture")),self.assertRaises(FileNotFoundError):v.plan("worker_start",None)
+    def test_smoke_real_import(self):
+        import subprocess,sys
+        def actual(argv,**kw):
+            return subprocess.Popen([sys.executable,"-B","-c",argv[-1]],cwd=kw["cwd"],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        def run(argv,**kw):
+            proc=actual(argv,**kw)
+            out,err=proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode,0,err)
+            return proc
+        with patch.object(u,"ROOT",Path(__file__).resolve().parent),patch.object(u,"secure_read",side_effect=lambda p,n:p.read_bytes()),patch.object(u.subprocess,"run",side_effect=run):
+            u.smoke(Path(__file__).with_name("admin_tools.py").read_bytes())
+if __name__=="__main__":unittest.main()

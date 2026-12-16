@@ -6,6 +6,7 @@ from operations import READ_OPS,MUTATIONS,UNITS
 import release_selection as selection
 import release_control as release
 import adapter_update as updater
+import maintenance_v2
 
 STATE=pathlib.Path("/var/lib/avc-admin-control")
 BACKUPS=pathlib.Path("/var/backups/ai-video-creator")
@@ -63,7 +64,7 @@ def logs(audit=False):
             if audit:
                 m=re.search(r"\b(?:admin_operation|operation)=([a-z_]{1,48}) result=(ok|failed|denied|prepared|accepted)\b",msg)
                 if not m:continue
-                if m[1] not in set(READ_OPS)|set(MUTATIONS)|{"select_release","ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute","update_adapter","rollback_adapter"}:continue
+                if m[1] not in set(maintenance_v2.ROLES)|set(READ_OPS)|set(MUTATIONS)|{"select_release","ping","server_status","service_status","port_status","worker_status","health_check","write_probe","file_write","read","prepare","execute","update_adapter","rollback_adapter"}:continue
                 item.update(operation=m[1],result=m[2])
             else:
                 m=re.search(r"\b(job_failed|job_completed|job_started|job_interrupted|production_attempt_failed|queue_database_unavailable)\b",msg)
@@ -116,6 +117,8 @@ def git_status():
     return {"deployment":p.name,"git_revision":rev,"tracked_changes":dirty,"source_blob_hashes":hashes}
 
 def read(op):
+    import maintenance_v2 as v2
+    if op in v2.SCOPES:return v2.read(op,run,db,unit)
     if op=="release_status":return release.summary()
     if op=="queue_status":return {"storyboard":counts()}
     if op=="generation_status":
@@ -142,7 +145,7 @@ def read(op):
     if op=="mcp_update_status":
         root=pathlib.Path("/opt/avc-auth0-mcp")
         result={}
-        for name in ("server.py","policy.py","admin_tools.py","operations.py","broker.py","maintenance.sh","adapter_update.py","update_tools.py"):
+        for name in ("server.py","policy.py","admin_tools.py","operations.py","broker.py","maintenance.sh","adapter_update.py","update_tools.py","maintenance_v2.py","release_control.py","release_selection.py"):
             p=root/name
             if p.is_file() and not p.is_symlink() and p.stat().st_size<2000000:result[name]=hashlib.sha256(p.read_bytes()).hexdigest()
         return {"source_sha256":result,"service":unit("avc-auth0-mcp.service"),"self_update_enabled":True,"self_update_scope":"unprivileged_adapter_only","adapter_update":updater.status(),"update_service":unit(updater.UNIT)}
@@ -203,6 +206,9 @@ def handle(req):
     if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest"}:raise ValueError("invalid request")
     scopes=authenticate(req["token"])
     op=req["operation"];kind=req["kind"]
+    if kind in ("review_prepare","review_execute"):
+        import maintenance_v2
+        return maintenance_v2.reviewed(req,scopes,run)
     if kind in ("prepare_adapter","execute_adapter"):
         if not {READ,"infra:system"}<=scopes:raise ValueError("scope")
         if kind=="prepare_adapter":
@@ -234,7 +240,7 @@ def main():
         if len(raw)>24576 or not raw.endswith(b"\n"):raise ValueError("request size")
         req=json.loads(raw)
         candidate=req.get("operation") if isinstance(req,dict) else None
-        if isinstance(candidate,str) and candidate in set(READ_OPS)|set(MUTATIONS)|{"select_release","update_adapter","rollback_adapter"}:op=candidate
+        if isinstance(candidate,str) and candidate in set(maintenance_v2.ROLES)|set(READ_OPS)|set(MUTATIONS)|{"select_release","update_adapter","rollback_adapter"}:op=candidate
         data=handle(req)
         result={"ok":True,"result":data}
         outcome="ok"

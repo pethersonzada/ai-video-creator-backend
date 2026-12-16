@@ -1,4 +1,5 @@
 """Fixed administrative capability catalog shared by MCP and privileged broker."""
+from maintenance_v2 import SCOPES
 READ_OPS={
  "release_status":"infra:deploy",
  "queue_status":"infra:database",
@@ -15,6 +16,7 @@ READ_OPS={
  "operation_status":"infra:read",
  "mcp_update_status":"infra:system",
 }
+READ_OPS.update(SCOPES)
 MUTATIONS={
  "restart_service":("infra:services","Restart only ai-video-creator; refuse active queue."),
  "create_backup":("infra:backup","Create a local encrypted PostgreSQL backup; verify catalog, not restore."),

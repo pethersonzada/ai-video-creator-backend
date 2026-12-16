@@ -2,7 +2,7 @@
 import asyncio,json,socket
 from typing import Literal
 from mcp.types import ToolAnnotations
-TOOL_NAMES=("prepare_adapter_update","prepare_adapter_rollback","execute_adapter_update")
+TOOL_NAMES=("prepare_reviewed_action","execute_reviewed_action","prepare_adapter_update","prepare_adapter_rollback","execute_adapter_update")
 
 def broker(request,token):
     data=json.dumps({"token":token,**request},separators=(",",":")).encode()+b"\n"
@@ -21,6 +21,18 @@ def broker(request,token):
     return result["result"]
 
 def register(mcp,SCOPE,TOKEN,slots):
+    from maintenance_v2 import ROLES
+    async def reviewed(role,confirmation=None):
+        if role not in ROLES or not {"infra:read","infra:"+ROLES[role]}<=SCOPE.get():raise RuntimeError("Insufficient OAuth scope")
+        req={"operation":role,"kind":"review_prepare" if confirmation is None else "review_execute"}
+        if confirmation is not None:req["confirmation"]=confirmation
+        async with slots:return await asyncio.to_thread(broker,req,TOKEN.get())
+    async def prepare_reviewed_action(role:str)->dict:return await reviewed(role)
+    async def execute_reviewed_action(role:str,confirmation:str)->dict:return await reviewed(role,confirmation)
+    for fn in (prepare_reviewed_action,execute_reviewed_action):
+        mcp.tool(name=fn.__name__,description="Only locally provisioned, independently reviewed operations. Show exact plan. Execute only on explicit one-use owner approval. See reviewed_inventory.",
+            annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=False,openWorldHint=False),
+            meta={"securitySchemes":[{"type":"oauth2","scopes":["infra:read"]}]})(fn)
     async def remote(req):
         if not {"infra:read","infra:system"}<=SCOPE.get():raise RuntimeError("Insufficient OAuth scope")
         async with slots:return await asyncio.to_thread(broker,req,TOKEN.get())

@@ -19,7 +19,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def digest(data):return hashlib.sha256(data).hexdigest()
 def current():return secure_read(ROOT/FILE,MAX)
 def record(name):return json.loads(secure_read(STATE/name,16000))
-def put(name,data):atomic(STATE/name,json.dumps(data,separators=(",",":")).encode())
+def put(name,data):
+    if name=="result.json":
+        path=STATE/"history.json"
+        history=json.loads(secure_read(path,60000)) if path.exists() else []
+        atomic(path,json.dumps((history+[{**data,"utc_epoch":int(time.time())}])[-64:]).encode())
+    atomic(STATE/name,json.dumps(data,separators=(",",":")).encode())
 def remove(name):(STATE/name).unlink(missing_ok=True)
 def ensure_state():
     s=STATE.stat()
@@ -48,7 +53,28 @@ def validate(raw):
     require(all(isinstance(p[k],str) and SHA.fullmatch(p[k]) for k in ("before_sha256","after_sha256")),"Invalid hash")
     require(p["before_sha256"]!=p["after_sha256"],"No change")
     return p
+WORKFLOW=".github/workflows/avc-maintenance-v2.yml"
+WORKFLOW_SHA="dbc0284d25cbfe94c73b8b2e318997b6664233ca0ad4538a5e1cb4b94f88fdb0"
+def fetch(url):
+    with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url,headers={"User-Agent":"AVC-maintenance"}),timeout=3) as r:
+        data=r.read(262145)
+    require(0<len(data)<=262144,"Response size")
+    return data
+def verify_ci(revision):
+    require(REV.fullmatch(revision),"Revision")
+    api=f"https://api.github.com/repos/{REPO}/actions"
+    runs=json.loads(fetch(f"{api}/workflows/avc-maintenance-v2.yml/runs?head_sha={revision}&event=push&per_page=1"))["workflow_runs"]
+    require(len(runs)==1,"CI missing")
+    r=runs[0]
+    require(r["head_sha"]==revision and r["head_branch"]=="infra/mcp-maintenance-v2" and
+        r["head_repository"]["full_name"]==REPO and r["event"]=="push" and r["status"]=="completed" and
+        r["conclusion"]=="success" and r["path"]==WORKFLOW and type(r["id"]) is int,"CI provenance")
+    require(digest(fetch(f"https://raw.githubusercontent.com/{REPO}/{revision}/{WORKFLOW}"))==WORKFLOW_SHA,"CI workflow")
+    jobs=json.loads(fetch(f"{api}/runs/{r['id']}/jobs?per_page=5"))
+    require(jobs["total_count"]==1 and len(jobs["jobs"])==1 and jobs["jobs"][0]["name"]=="regression" and jobs["jobs"][0]["conclusion"]=="success","CI job")
+    return r["id"]
 def download(revision):
+    verify_ci(revision)
     url=f"https://raw.githubusercontent.com/{REPO}/{revision}/deploy/auth0-mcp/{FILE}"
     with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url,headers={"User-Agent":"AVC-adapter-update"}),timeout=5) as r:
         raw=r.read(MAX+1)
@@ -111,7 +137,7 @@ def smoke(candidate):
         d=pathlib.Path(td);d.chmod(0o755)
         (d/FILE).write_bytes(candidate)
         # Only immutable helper modules from the installed runtime.
-        for n in ("operations.py",):
+        for n in ("operations.py","maintenance_v2.py","release_control.py"):
             (d/n).write_bytes(secure_read(ROOT/n,MAX))
         for module in d.glob("*.py"):
             module.chmod(0o644)
@@ -142,6 +168,7 @@ def recover_locked():
     remove("transaction.json");remove("prior.py")
 def apply_locked():
     p=record("approved.json");remove("approved.json")
+    put("result.json",{"status":"preflight","revision":p["revision"],"operation":p["operation"]})
     require(p["operation"] in ("update_adapter","rollback_adapter") and type(p["expires"]) is int and p["expires"]>=int(time.time()),"Expired approval")
     old=current();candidate=secure_read(STATE/"candidate.py",MAX)
     require(digest(old)==p["before_sha256"] and digest(candidate)==p["after_sha256"],"Approved hash mismatch")
@@ -153,6 +180,7 @@ def apply_locked():
     put("transaction.json",p)
     try:
         atomic(ROOT/FILE,candidate,0o644)
+        put("result.json",{"status":"restart","revision":p["revision"]})
         run("/usr/bin/systemctl","restart","avc-auth0-mcp.service",timeout=30)
         ready()
         require(digest(current())==p["after_sha256"],"Installed adapter changed")
@@ -171,11 +199,13 @@ def main():
             if sys.argv[1]=="recover":recover_locked()
             else:
                 try:apply_locked()
-                except BaseException:
+                except BaseException as err:
                     if not (STATE/"transaction.json").exists():
                         # Preserve rollback result if the failure occurred after the swap.
                         try:already=record("result.json").get("status")=="rolled_back"
                         except Exception:already=False
-                        if not already:put("result.json",{"status":"failed_before_swap"})
+                        if not already:
+                            category=type(err).__name__
+                            put("result.json",{"status":"failed_before_swap","error":category if category in ("RuntimeError","PermissionError","FileNotFoundError","CalledProcessError","TimeoutExpired","ValueError","OSError") else "other"})
                     raise
 if __name__=="__main__":main()
