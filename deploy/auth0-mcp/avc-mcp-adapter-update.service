@@ -1,0 +1,18 @@
+[Unit]
+Description=AVC constrained MCP adapter update and recovery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/avc-auth0-mcp/venv/bin/python -B /opt/avc-auth0-mcp/adapter_update.py apply
+ExecStopPost=/opt/avc-auth0-mcp/venv/bin/python -B /opt/avc-auth0-mcp/adapter_update.py recover
+TimeoutStartSec=240
+TimeoutStopSec=180
+MemoryMax=160M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
