@@ -111,3 +111,4 @@ def register(mcp,SCOPE,TOKEN,STATE,slots):
     async def confirm_release(confirmation:str)->dict:
         return await remote({"kind":"confirm_selection","operation":"select_release","confirmation":confirmation},"infra:deploy")
     add("confirm_release",confirm_release,"Select exactly the prepared release only after explicit owner approval. Separate deployment approval required. Never synthesize approval.",["infra:read","infra:deploy"],write=True,critical=True)
+# AVC homologation: adapter-only update/rollback marker; no runtime behavior change.
