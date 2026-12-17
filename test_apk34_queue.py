@@ -37,6 +37,47 @@ class APK34QueueTest(unittest.TestCase):
             api.queue.finish(ident,"succeeded",{"production":{"title":"Original"}},attempt=row[-1])
             self.assertEqual(client.get("/api/jobs/"+str(ident),headers=h).json()["result"],{"production":{"title":"Original"}})
             self.assertEqual(client.post("/api/jobs/"+str(ident)+"/regenerate",headers=h).status_code,409)
+            # An already completed job is immutable under repeated cancellation.
+            terminal=client.get("/api/jobs/"+str(ident),headers=h).json()
+            self.assertEqual(client.post("/api/jobs/"+str(ident)+"/cancel",headers=other).status_code,404)
+            repeated=client.post("/api/jobs/"+str(ident)+"/cancel",headers=h)
+            self.assertEqual(repeated.status_code,200,repeated.text)
+            self.assertEqual(repeated.json()["updatedAt"],terminal["updatedAt"])
+            self.assertEqual(client.get("/api/jobs/"+str(ident),headers=h).json(),terminal)
+
+            # First cancellation transitions running -> cancel_requested. A
+            # retry must not extend the watchdog's deadline or allow late success.
+            cancelling=uuid.UUID(client.post("/api/production/jobs",headers=h,json=request).json()["id"])
+            active=api.queue.claim();self.assertEqual(active[0],cancelling)
+            cancel_url="/api/jobs/"+str(cancelling)+"/cancel"
+            first=client.post(cancel_url,headers=h)
+            self.assertEqual(first.status_code,200,first.text)
+            self.assertEqual(first.json()["status"],"cancel_requested")
+            with psycopg.connect(admin) as db:
+                db.execute("UPDATE video_jobs SET updated_at=now()-interval '7 minutes' WHERE id=%s",(cancelling,))
+            aged=client.get("/api/jobs/"+str(cancelling),headers=h).json()
+            self.assertEqual(client.post(cancel_url,headers=other).status_code,404)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                retries=list(pool.map(lambda _:client.post(cancel_url,headers=h),range(2)))
+            for retry in retries:
+                self.assertEqual(retry.status_code,200,retry.text)
+                self.assertEqual(retry.json()["status"],"cancel_requested")
+                self.assertEqual(retry.json()["updatedAt"],aged["updatedAt"])
+            api.queue.expire()
+            api.queue.finish(cancelling,"succeeded",{"wrong":True},attempt=active[-1])
+            cancelled=client.get("/api/jobs/"+str(cancelling),headers=h).json()
+            self.assertEqual(cancelled["status"],"cancelled")
+            self.assertIsNone(cancelled["result"])
+            self.assertEqual(client.post(cancel_url,headers=h).json()["updatedAt"],cancelled["updatedAt"])
+
+            queued=uuid.UUID(client.post("/api/production/jobs",headers=h,json=request).json()["id"])
+            queued_url="/api/jobs/"+str(queued)+"/cancel"
+            gone=client.post(queued_url,headers=h)
+            self.assertEqual(gone.status_code,200,gone.text)
+            self.assertEqual(gone.json()["status"],"cancelled")
+            self.assertEqual(client.post(queued_url,headers=h).json()["updatedAt"],gone.json()["updatedAt"])
+            self.assertIsNone(api.queue.claim())
+
             failed=uuid.UUID(client.post("/api/production/jobs",headers=h,json=request).json()["id"])
             row=api.queue.claim();self.assertEqual(row[0],failed)
             with psycopg.connect(admin) as db:db.execute("UPDATE video_jobs SET updated_at=now()-interval '7 minutes' WHERE id=%s",(failed,))
