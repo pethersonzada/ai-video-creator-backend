@@ -24,7 +24,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse(r.approval_path(state,"deploy_backend").exists())
     def test_mismatch_cannot_download_or_install(self):
         bad={n:b"wrong" for n in r.ALLOWED}
-        with patch.object(r,"current_dir",return_value=Path("/tmp/fixture")),patch.object(r,"snapshot",return_value=bad),patch.object(r,"fetch_sources") as fetch:
+        with tempfile.TemporaryDirectory() as td,patch.object(r,"current_dir",return_value=Path(td)),patch.object(r,"snapshot",return_value=bad),patch.object(r,"fetch_sources") as fetch:
             with self.assertRaisesRegex(RuntimeError,"baseline"):r.apply(self.p,"one","deploy_backend")
             fetch.assert_not_called()
     def test_ci_provenance_requires_exact_head(self):

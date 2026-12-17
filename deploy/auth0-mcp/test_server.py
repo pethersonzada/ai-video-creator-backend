@@ -40,22 +40,27 @@ class TestAuth(unittest.TestCase):
         self.assertEqual(c.post("/infra/mcp",headers={"Authorization":"Bearer invalid"},json={}).status_code,401)
     def test_protocol_and_actual_file_probe_in_fixture_directory(self):
         c=self.client;h={"Authorization":"Bearer "+self.token(),"Accept":"application/json, text/event-stream"}
-        with patch.object(server.JWKS,"get_signing_key_from_jwt",return_value=SimpleNamespace(key=self.key.public_key())),tempfile.TemporaryDirectory() as td,patch.object(server,"STATE",Path(td)):
-            init=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}})
-            self.assertEqual(init.status_code,200,init.text)
-            tools=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-            self.assertEqual({t["name"] for t in tools.json()["result"]["tools"]},set(server.TOOLS)|set(server.admin_tools.TOOL_NAMES)|set(server.update_tools.TOOL_NAMES))
-            for descriptor in tools.json()["result"]["tools"]:
-                for scheme in descriptor["_meta"]["securitySchemes"]:
-                    scopes=scheme["scopes"]
-                    self.assertEqual(len(scopes),len(set(scopes)),descriptor["name"])
-            for name in ("ping","server_status","write_probe"):
-                res=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{}}})
-                self.assertEqual(res.status_code,200,res.text)
-                self.assertFalse(res.json()["result"].get("isError",False),res.text)
-            self.assertTrue((Path(td)/"write-probe.json").is_file())
-            h["Authorization"]="Bearer "+self.token(scope="infra:read")
-            denied=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_probe","arguments":{}}})
-            self.assertEqual(denied.status_code,403)
+        with tempfile.TemporaryDirectory() as td:
+            proc=Path(td)/"proc";proc.mkdir()
+            (proc/"meminfo").write_text("MemTotal: 1024 kB\nMemAvailable: 512 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+            (proc/"stat").write_text("cpu 1 2 3 4 5 6 7 8\n")
+            (proc/"uptime").write_text("100.0 0.0\n")
+            with patch.object(server.JWKS,"get_signing_key_from_jwt",return_value=SimpleNamespace(key=self.key.public_key())),patch.object(server,"STATE",Path(td)),patch.object(server,"Path",side_effect=lambda p:proc/Path(p).name),patch.object(server.shutil,"disk_usage",return_value=SimpleNamespace(total=1024,used=512,free=512)),patch.object(server.shutil,"which",return_value=None),patch.object(server,"cmd",side_effect=AssertionError("unexpected command")):
+                init=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}})
+                self.assertEqual(init.status_code,200,init.text)
+                tools=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+                self.assertEqual({t["name"] for t in tools.json()["result"]["tools"]},set(server.TOOLS)|set(server.admin_tools.TOOL_NAMES)|set(server.update_tools.TOOL_NAMES))
+                for descriptor in tools.json()["result"]["tools"]:
+                    for scheme in descriptor["_meta"]["securitySchemes"]:
+                        scopes=scheme["scopes"]
+                        self.assertEqual(len(scopes),len(set(scopes)),descriptor["name"])
+                for name in ("ping","server_status","write_probe"):
+                    res=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{}}})
+                    self.assertEqual(res.status_code,200,res.text)
+                    self.assertFalse(res.json()["result"].get("isError",False),res.text)
+                self.assertTrue((Path(td)/"write-probe.json").is_file())
+                h["Authorization"]="Bearer "+self.token(scope="infra:read")
+                denied=c.post("/infra/mcp",headers=h,json={"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_probe","arguments":{}}})
+                self.assertEqual(denied.status_code,403)
 
 if __name__=="__main__":unittest.main(verbosity=2)

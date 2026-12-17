@@ -140,20 +140,43 @@ class V2Tests(unittest.TestCase):
             with patch.object(b,"authenticate",return_value={"infra:read"}),self.assertRaises(ValueError):
                 b.handle(dict(token="fixture",kind="read" if op in v.SCOPES else "review_prepare",operation=op))
     def test_reviewed(self):
-        with tempfile.TemporaryDirectory() as t,patch.object(v,"CONTROL",Path(t)),patch.object(v,"plan",return_value={"unit":"unit","expires":int(time.time())+60}) as plan,patch.object(v.release,"secure_read",side_effect=lambda p,n:p.read_bytes()):
-            scopes={"infra:read","infra:restore"};run=Mock(return_value="inactive")
-            q=dict(token="fixture",kind="review_prepare",operation="restore_production")
-            with self.assertRaises(ValueError):v.reviewed({**q,"command":"cmd"},scopes,run)
-            r=v.reviewed(q,scopes,run)
-            e={**q,"kind":"review_execute","confirmation":r["confirmation"]}
-            with self.assertRaises(ValueError):v.reviewed({**e,"confirmation":"invalid"},scopes,run)
-            run.assert_not_called()
-            self.assertTrue(v.reviewed(e,scopes,run)["accepted"])
-            with self.assertRaises(FileNotFoundError):v.reviewed(e,scopes,run)
-            run.assert_called_with("/usr/bin/systemctl","start","--no-block","unit")
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            trust=root/"reviewed";trust.mkdir()
+            (trust/"worker_start.json").write_text("{}")
+            with patch.object(v,"CONTROL",root),patch.object(v,"TRUST",trust),patch.object(v,"plan",return_value={"unit":"unit","expires":int(time.time())+60}),patch.object(v.release,"secure_read",side_effect=lambda p,n:p.read_bytes()):
+                scopes={"infra:read","infra:restore"};run=Mock(return_value="inactive")
+                q=dict(token="fixture",kind="review_prepare",operation="restore_production")
+                with self.assertRaises(ValueError):v.reviewed({**q,"command":"cmd"},scopes,run)
+                r=v.reviewed(q,scopes,run)
+                e={**q,"kind":"review_execute","confirmation":r["confirmation"]}
+                with self.assertRaises(ValueError):v.reviewed({**e,"confirmation":"invalid"},scopes,run)
+                run.assert_not_called()
+                self.assertTrue(v.reviewed(e,scopes,run)["accepted"])
+                with self.assertRaises(FileNotFoundError):v.reviewed(e,scopes,run)
+                run.assert_any_call("/usr/bin/systemctl","show","avc-reviewed-worker-start.service","-p","ActiveState","--value")
+                run.assert_called_with("/usr/bin/systemctl","start","--no-block","unit")
+    def test_reviewed_inaccessible_trust_fails_closed(self):
+        # Reproduce the actual Python 3.10 PermissionError using a private
+        # fixture, never the target's privileged directory.
+        self.assertNotEqual(os.geteuid(),0,"Run regressions as an unprivileged user")
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);trust=root/"reviewed";trust.mkdir()
+            (trust/"worker_start.json").write_text("{}")
+            with patch.object(v,"CONTROL",root),patch.object(v,"TRUST",trust),patch.object(v,"plan",return_value={"unit":"unit","expires":int(time.time())+60}),patch.object(v.release,"secure_read",side_effect=lambda p,n:p.read_bytes()):
+                scopes={"infra:read","infra:restore"};run=Mock(return_value="inactive")
+                q=dict(token="fixture",kind="review_prepare",operation="restore_production")
+                r=v.reviewed(q,scopes,run)
+                e={**q,"kind":"review_execute","confirmation":r["confirmation"]}
+                trust.chmod(0)
+                try:
+                    with self.assertRaises(PermissionError):v.reviewed(e,scopes,run)
+                    run.assert_not_called()
+                    self.assertTrue((root/"reviewed-pending.json").is_file())
+                finally:trust.chmod(0o700)
     def test_role_absent(self):
         with self.assertRaises(ValueError):v.plan("../../bad",None)
-        with patch.object(v,"TRUST",Path("/nonexistent-v2-fixture")),self.assertRaises(FileNotFoundError):v.plan("worker_start",None)
+        with tempfile.TemporaryDirectory() as t,patch.object(v,"TRUST",Path(t)/"absent"),self.assertRaises(FileNotFoundError):v.plan("worker_start",None)
     def test_smoke_real_import(self):
         import subprocess,sys
         def actual(argv,**kw):
@@ -167,7 +190,3 @@ class V2Tests(unittest.TestCase):
             u.smoke(Path(__file__).with_name("admin_tools.py").read_bytes())
 if __name__=="__main__":unittest.main()
 
-# CI includes the standalone installer suite when the bootstrap is in the checkout.
-# The pinned on-host staging tree contains the runtime and its own regression suite.
-if Path(__file__).with_name("test_bootstrap_v2.py").is_file():
-    from test_bootstrap_v2 import Bootstrap

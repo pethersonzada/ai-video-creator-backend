@@ -27,7 +27,8 @@ class AdminTest(unittest.TestCase):
             with self.assertRaises(ValueError):a.file_write_at(state,"draft.py","x","NEW")
             with self.assertRaises(ValueError):a.file_write_at(state,"../app.py","x","NEW")
             with self.assertRaises(ValueError):a.file_write_at(state,".env","x","NEW")
-            (state/"workspace"/"linked.txt").symlink_to("/etc/passwd")
+            (state/"outside.txt").write_text("outside fixture")
+            (state/"workspace"/"linked.txt").symlink_to(state/"outside.txt")
             with self.assertRaises(ValueError):a.file_read_at(state,"linked.txt")
             self.assertFalse(out["live_code_modified"])
     def test_broker_rejects_unapproved_scope_and_command(self):

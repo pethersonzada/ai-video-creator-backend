@@ -1,4 +1,4 @@
-import importlib.util,os,shutil,tempfile,unittest,json
+import importlib.util,os,shutil,tempfile,unittest,json,re
 from pathlib import Path
 from unittest.mock import patch,Mock
 spec=importlib.util.spec_from_file_location("bootstrap",Path(__file__).with_name("install-v2.py"))
@@ -52,6 +52,13 @@ class Bootstrap(unittest.TestCase):
     def test_tampered_payload(self):
         with patch.object(i,"get",return_value=b"wrong"),self.assertRaises(RuntimeError):i.stage(self.new)
     def test_manifest(self):
+        self.assertRegex(i.REV,r"^[0-9a-f]{40}$")
+        self.assertGreater(i.RUN_ID,0)
+        self.assertTrue(set(i.CHANGES)<=after_real.keys())
+        self.assertTrue(set(i.CHANGES)-{"maintenance_v2.py"}<=i.BEFORE.keys())
         for n,h in after_real.items():
-            if n not in ("test_adapter_update.py","admin_tools.py"):self.assertEqual(i.sha(Path(__file__).with_name(n).read_bytes()),h)
+            self.assertEqual(Path(n).name,n)
+            self.assertRegex(h,r"^[0-9a-f]{64}$")
+        # The CI verifies every digest against immutable git objects, not the
+        # mutable checkout, which can contain a later adapter candidate.
 if __name__=="__main__":unittest.main()

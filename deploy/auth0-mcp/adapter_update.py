@@ -54,7 +54,7 @@ def validate(raw):
     require(p["before_sha256"]!=p["after_sha256"],"No change")
     return p
 WORKFLOW=".github/workflows/avc-maintenance-v2.yml"
-WORKFLOW_SHA="dbc0284d25cbfe94c73b8b2e318997b6664233ca0ad4538a5e1cb4b94f88fdb0"
+WORKFLOW_SHA="6f21d4ab46a9cdb1839e49a9808c394450ddb23f21fd156fd0422dc002147f9e"
 def fetch(url):
     with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url,headers={"User-Agent":"AVC-maintenance"}),timeout=3) as r:
         data=r.read(262145)
