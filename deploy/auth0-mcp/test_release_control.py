@@ -47,4 +47,39 @@ class ReleaseTests(unittest.TestCase):
     def test_wrong_blob_is_not_compiled(self):
         with patch.object(r,"get",return_value=b"pass\n"):
             with self.assertRaisesRegex(RuntimeError,"CI guard source mismatch|Pinned source"):r.fetch_sources(self.p)
+    def test_incomplete_journal_preserved_without_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td);backup=base/"mcp-release-fixture";backup.mkdir(mode=0o700)
+            data={n:b"prior:"+n.encode() for n in self.p["files"]}
+            for n,raw in data.items():(backup/n).write_bytes(raw)
+            (backup/"manifest.sha256").write_text("fixture\n")
+            (backup/"ai_video.gpg").write_bytes(b"unverified encrypted fixture")
+            with patch.object(r,"secure_recovery_directory") as trusted,patch.object(r,"secure_read",side_effect=lambda p,n=16000:p.read_bytes()):
+                r.preserve_incomplete_backup(backup,self.p,"fixture",data)
+            trusted.assert_any_call(backup)
+            self.assertFalse(backup.exists())
+            archived=list(base.glob("mcp-release-fixture.incomplete.*/journal"))
+            self.assertEqual(len(archived),1)
+            self.assertEqual((archived[0]/"ai_video.gpg").read_bytes(),b"unverified encrypted fixture")
+            for n,raw in data.items():self.assertEqual((archived[0]/n).read_bytes(),raw)
+
+    def test_completed_or_mismatched_journal_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td);backup=base/"mcp-release-fixture";backup.mkdir(mode=0o700)
+            data={n:b"prior" for n in self.p["files"]}
+            for n,raw in data.items():(backup/n).write_bytes(raw)
+            (backup/"manifest.sha256").write_text("wrong\n")
+            with patch.object(r,"secure_recovery_directory"),patch.object(r,"secure_read",side_effect=lambda p,n=16000:p.read_bytes()):
+                with self.assertRaisesRegex(RuntimeError,"journal mismatch"):r.preserve_incomplete_backup(backup,self.p,"fixture",data)
+                (backup/"manifest.sha256").write_text("fixture\n")
+                (backup/"completed").write_text("OK\n")
+                with self.assertRaisesRegex(RuntimeError,"Completed"):r.preserve_incomplete_backup(backup,self.p,"fixture",data)
+            self.assertEqual(list(base.iterdir()),[backup])
+
+    def test_symlink_recovery_directory_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td);target=base/"target";target.mkdir(mode=0o700)
+            link=base/"link";link.symlink_to(target,target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError,"Invalid recovery directory"):r.secure_recovery_directory(link)
+            self.assertTrue(link.is_symlink())
 if __name__=="__main__":unittest.main()
