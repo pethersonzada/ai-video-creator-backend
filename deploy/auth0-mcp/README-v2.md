@@ -1,7 +1,7 @@
 # AVC maintenance V2 · scope and operator review
 
-Candidate code a067089c2cc76b302c17dee6cb3e7c16501c9a68; base af132e3eb5cf6cb106f21f7111461d61108c0cd3.
-CI 49935582745 runs the 55 regression tests on Ubuntu 24.04 / Python 3.11. The operator installer runs them again under the AVC MCP account on the target. The additional seven tests in the installer checkout use a temporary tree and simulated services. These checks do not constitute independent review or live acceptance.
+Candidate code aeff1945f0a96f813fe6fe65ff16fd0b5f9acf29; initial candidate a067089c2cc76b302c17dee6cb3e7c16501c9a68; base af132e3eb5cf6cb106f21f7111461d61108c0cd3.
+CI [49937702715](https://github.com/pethersonzada/ai-video-creator-backend/actions/runs/49937702715) passed 56 runtime and 7 installer regressions on Ubuntu 22.04 / Python 3.10.22, UID 1001, umask 0077. A root-owned inaccessible trust-directory fixture reproduced PermissionError; test_reviewed and the new fail-closed regression passed. The corrected installer pins that revision, workflow hash and all 20 payload hashes. The installer checkout adds two tests for workflow tampering and unprivileged staging. On-host tests run as avc-auth0-mcp with sanitized environment before the approval prompt. These checks do not constitute independent review or live acceptance. No production permissions changed.
 
 ## Trust boundary
 
@@ -19,6 +19,6 @@ An independent administrator must review and provision each role individually. T
 
 ## Recovery and acceptance
 
-The installer requires a TTY, approved target, pinned files, maintenance locks and no pending operations. It stops only MCP and its socket. Installation performs atomic replacement per file with the service stopped. A handled error restores original files and restarts both. In a hard power loss during bootstrap, inspect /var/backups/avc-auth0-mcp/maintenance-v2.*/install.jsonl and recover the backed up files independently before restarting; this initial multi-file bootstrap is not power-loss atomic. The adapter uses its existing separate systemd recovery service, timer and previous-version journal. Do not confuse this with rollback of the entire bootstrap.
+The installer requires a TTY, approved target, pinned files, maintenance locks and no pending operations. It stops only MCP and its socket. Installation performs atomic replacement per file with the service stopped. A handled error restores original files and restarts both. SIGINT, SIGTERM and SIGHUP during the swap use the rollback handler; SIGKILL and hard power loss cannot run that handler. In a hard power loss during bootstrap, inspect /var/backups/avc-auth0-mcp/maintenance-v2.*/install.jsonl and recover the backed up files independently before restarting; this initial multi-file bootstrap is not power-loss atomic. The adapter uses its existing separate systemd recovery service, timer and previous-version journal. Do not confuse this with rollback of the entire bootstrap.
 
 After installation rediscover 56 tools, verify 11 scopes, compare installed hashes to the installer, verify authenticated health, source baseline, database metrics, audit and incident summaries. Validate one harmless adapter commit through the same checked branch and CI. Confirm its exact digest, restart and readiness, prepare separately approved rollback, then verify the original digest. Test fault injection only in an isolated replica. Do not assume a failed backend deployment can be retried without reviewing its backup journal.

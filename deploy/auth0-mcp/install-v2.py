@@ -3,8 +3,10 @@
 import fcntl, hashlib, json, os, platform, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
-REV="a067089c2cc76b302c17dee6cb3e7c16501c9a68"
-RUN_ID=49935582745
+REV="aeff1945f0a96f813fe6fe65ff16fd0b5f9acf29"
+RUN_ID=49937702715
+WORKFLOW=".github/workflows/avc-maintenance-v2.yml"
+WORKFLOW_SHA="6f21d4ab46a9cdb1839e49a9808c394450ddb23f21fd156fd0422dc002147f9e"
 REPO="pethersonzada/ai-video-creator-backend"
 HOST="instance-hunter-amd-84a37a26"
 URL="https://137-131-243-114.sslip.io"
@@ -28,7 +30,7 @@ BEFORE={
     "update_tools.py": "75b10e2d2f2adde665389d58d4066076340fb96a07fc140136be6bec5d5ca5b3"
 }
 AFTER={
-    "adapter_update.py": "5d56d31f766d3a039d48f86c791789d80c5b6ecf839ca33d9f4d017b683b65d8",
+    "adapter_update.py": "2a1129835e8784e4f2c238425997d6bd0e440e28d2d3920c44aab843597859fb",
     "admin_tools.py": "9fd539ccbc3025d2d6246ccc671636748111c748264736fb761575478f27ccdf",
     "backend-release.json": "abfe5497c390ebebb923e57a7afa7259a4d60aa284943ec1c1e82120c4fb248b",
     "broker.py": "f2c478cbfae87a0a810f3ffd500de7cb8ef42303fd4cdc5c6cfc4fad9eb726de",
@@ -41,12 +43,12 @@ AFTER={
     "release_control.py": "29b8a03ea07b0155da4b976b1c4acbb33d7f045d557b4925e47d3172e6cfbb34",
     "release_selection.py": "588cb1eeed5e752c7e9950694f38f210d02677f9f21ee4c006683b0eef8b14eb",
     "server.py": "8e7a8a78d37cd298ff2ae1cecbe52161975e19bb8b5153d1ecfcd7ba23cb303f",
-    "test_adapter_update.py": "368fab419abe25a47bc0f3f9026e30b3e7c869f10584b8d1eec81b422ae11350",
-    "test_admin.py": "df385df0e93f00e298edaaeca96893ca857997151c21b74faf4f6c31001809f3",
+    "test_adapter_update.py": "2c6c9fa08ee0a1580e8b94d2604a2e5259b2780c440b63215346a82e60e84039",
+    "test_admin.py": "94da093d75be4b23609d471b7a440396cc019cd61091007eeaea949d5909d17b",
     "test_nginx.py": "1694720a0ef60840e07dfc63f5e2f8e0d4c4b82c2e6da5194679166d5d1d641e",
     "test_policy.py": "d059a9043fcd44d0606a9bf952dbfdee7190aa02c7d9c4e3e9f510c9fbac301a",
-    "test_release_control.py": "2c0986ea624d1441c05aec5d296740ed73ce66bd9a4998205880bc28df03ffa2",
-    "test_server.py": "33ebb4e3f5697afddf92110f022bfb1f8374a91fbe55ffb5e89f660709b945e3",
+    "test_release_control.py": "41797db71ff5f509fe0857a190c3137e49703f817aa93500f0f594d3a2a7f0a1",
+    "test_server.py": "0794de12bc3cd6d8bfde7ee409d65b62982a84413f74c9636454398915486aa6",
     "update_tools.py": "2dc9d65efbc95bddc56fc756e696335bcf7f4de25a629f54431e1a73bc1205fc"
 }
 UNITS={
@@ -111,9 +113,10 @@ def ci():
     r=json.loads(get(url))
     check(r["id"]==RUN_ID and r["head_sha"]==REV and r["head_branch"]=="infra/mcp-maintenance-v2" and
           r["head_repository"]["full_name"]==REPO and r["event"]=="push" and r["status"]=="completed" and
-          r["conclusion"]=="success" and r["path"]==".github/workflows/avc-maintenance-v2.yml","CI mismatch")
+          r["conclusion"]=="success" and r["path"]==WORKFLOW,"CI mismatch")
+    check(sha(get(f"https://raw.githubusercontent.com/{REPO}/{REV}/{WORKFLOW}"))==WORKFLOW_SHA,"CI workflow mismatch")
     jobs=json.loads(get(url+"/jobs?per_page=5"))
-    check(jobs["total_count"]==1 and jobs["jobs"][0]["name"]=="regression" and
+    check(jobs["total_count"]==1 and len(jobs["jobs"])==1 and jobs["jobs"][0]["name"]=="regression" and
           jobs["jobs"][0]["conclusion"]=="success","CI job mismatch")
 def stage(d):
     for name,h in AFTER.items():

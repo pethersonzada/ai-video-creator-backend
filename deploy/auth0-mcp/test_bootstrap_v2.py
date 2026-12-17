@@ -51,6 +51,29 @@ class Bootstrap(unittest.TestCase):
         with patch.object(i,"get",return_value=json.dumps({"id":-1})),self.assertRaises(RuntimeError):i.ci()
     def test_tampered_payload(self):
         with patch.object(i,"get",return_value=b"wrong"),self.assertRaises(RuntimeError):i.stage(self.new)
+    def test_ci_pinned_workflow(self):
+        r=dict(id=i.RUN_ID,head_sha=i.REV,head_branch="infra/mcp-maintenance-v2",
+               head_repository={"full_name":i.REPO},event="push",status="completed",
+               conclusion="success",path=i.WORKFLOW)
+        jobs=dict(total_count=1,jobs=[dict(name="regression",conclusion="success")])
+        with patch.object(i,"WORKFLOW_SHA",i.sha(b"workflow")),patch.object(i,"get",side_effect=[json.dumps(r),b"workflow",json.dumps(jobs)]):
+            i.ci()
+        with patch.object(i,"get",side_effect=[json.dumps(r),b"wrong"]),self.assertRaisesRegex(RuntimeError,"CI workflow mismatch"):
+            i.ci()
+    def test_stage_runs_unprivileged(self):
+        payload={n:(self.new/n).read_bytes() for n in i.AFTER}
+        def download(url):
+            self.assertIn("/"+i.REV+"/deploy/auth0-mcp/",url)
+            return payload[url.rsplit("/",1)[1]]
+        with patch.object(i,"get",side_effect=download),patch.object(i.subprocess,"run") as test_run:
+            i.stage(self.new)
+        argv=test_run.call_args.args[0]
+        self.assertEqual(argv[:7],["/usr/sbin/runuser","-u","avc-auth0-mcp","--","/usr/bin/env","-i","PATH=/usr/bin:/bin"])
+        self.assertIn("test_adapter_update",argv)
+        self.assertEqual(test_run.call_args.kwargs["cwd"],self.new)
+        self.assertTrue(test_run.call_args.kwargs["check"])
+        self.assertEqual(self.new.stat().st_mode&0o777,0o755)
+        for n in i.AFTER:self.assertEqual((self.new/n).stat().st_mode&0o777,0o644)
     def test_manifest(self):
         self.assertRegex(i.REV,r"^[0-9a-f]{40}$")
         self.assertGreater(i.RUN_ID,0)
