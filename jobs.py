@@ -176,8 +176,13 @@ class Queue:
     def cancel(self,account_id,job_id):
         with self.tenant(account_id) as db:
             row = db.execute(
-                "UPDATE video_jobs SET status=CASE WHEN status='queued' THEN 'cancelled' WHEN status='running' THEN 'cancel_requested' ELSE status END,updated_at=now() WHERE id=%s RETURNING "+FIELDS,
-                (job_id,)).fetchone()
+                "UPDATE video_jobs SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancel_requested' END,updated_at=now() WHERE account_id=%s AND id=%s AND status IN ('queued','running') RETURNING "+FIELDS,
+                (account_id,job_id)).fetchone()
+            # Repeated cancellation is a read, not a heartbeat. In particular
+            # cancel_requested must retain its timestamp for watchdog expiry.
+            if row is None:
+                row=db.execute("SELECT "+FIELDS+" FROM video_jobs WHERE account_id=%s AND id=%s",
+                               (account_id,job_id)).fetchone()
         self.wake.set()
         return snapshot(row) if row else None
 
