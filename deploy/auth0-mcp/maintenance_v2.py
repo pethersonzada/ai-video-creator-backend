@@ -195,4 +195,21 @@ def reviewed_results(unit):
         if (TRUST/(role+".json")).is_file():
             state=unit("avc-reviewed-"+role.replace("_","-")+".service")
             results[role]={k:state.get(k) for k in ("ActiveState","Result","ExecMainStatus","InvocationID")}
+    # Only the current systemd invocation can claim a rehearsal result.
+    if "restore_rehearsal" in results:
+        path=CONTROL/"restore-rehearsal.json"
+        try:
+            record=json.loads(release.secure_read(path,4096))
+            valid=(set(record)=={"status","phase","archive_sha256","invocation_id","utc"}
+                and record["status"] in ("passed","failed")
+                and record["phase"] in ("preflight","decrypt","catalog","agent_cleanup","initdb","start","restore","verify","complete")
+                and type(record["utc"]) is int
+                and isinstance(record["archive_sha256"],str)
+                and re.fullmatch("[a-f0-9]{64}|",record["archive_sha256"])
+                and isinstance(record["invocation_id"],str)
+                and re.fullmatch("[a-f0-9]{32}",record["invocation_id"])
+                and record["invocation_id"]==results["restore_rehearsal"]["InvocationID"]
+                and (record["status"]!="passed" or record["phase"]=="complete"))
+            if valid:results["restore_rehearsal"]["rehearsal"]=record
+        except (OSError,ValueError,RuntimeError,TypeError):pass
     return {"reviewed":results}

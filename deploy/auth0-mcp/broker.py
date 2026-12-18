@@ -168,7 +168,7 @@ def read(op):
                     match=re.fullmatch(r"Reviewed maintenance failed: (RuntimeError|CalledProcessError|TimeoutExpired|FileExistsError|PermissionError|FileNotFoundError|InterruptedError|ValueError|OSError)",msg)
                     if match:items.append({"utc_epoch":int(entry.get("__REALTIME_TIMESTAMP","0"))//1000000,"failure_category":match[1]})
                     # Keep the separate fixed phase event; never include raw journal data.
-                    phase=re.fullmatch(r"Reviewed maintenance phase: (authorize|preflight|ci_verify|source_download|backup_prepare|backup_database|backup_encrypt|backup_catalog|backup_agent_cleanup|switch|rollback_switch|journal_complete)",msg)
+                    phase=re.fullmatch(r"Reviewed maintenance phase: (authorize|preflight|ci_verify|source_download|backup_prepare|backup_database|backup_encrypt|backup_decrypt|backup_catalog|backup_agent_cleanup|switch|rollback_switch|journal_complete)",msg)
                     if phase:items.append({"utc_epoch":int(entry.get("__REALTIME_TIMESTAMP","0"))//1000000,"failure_phase":phase[1]})
                 except (ValueError,TypeError):continue
             result["deployment_diagnostics"]=items[-10:]
