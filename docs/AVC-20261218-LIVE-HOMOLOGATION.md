@@ -1,0 +1,25 @@
+# AVC checkpoint — 2026-12-18
+
+## Live Oracle (read-only)
+- Host `instance-hunter-amd-84a37a26`, 56 tools discovered, 44 read-only calls returned successfully (five transient connector errors on concurrent calls resolved on sequential retries). 12 write/approval or staging-file calls not invoked.
+- All 11 OAuth scopes verified. All 11 component SHA-256 values exposed by mcp_update_status match AFTER in installer revision 146c7333a320379ab1c2c597be665dc0d3a26dc2; no reinstall. MCP and broker socket active; backend health/readiness HTTP 200. TLS verified; DNS expected.
+- 20 independently reviewed actions: no manifests installed; reviewed_results empty. Adapter self-update restricted to admin_tools.py; no pending approval/transaction. Last recorded rollback applied; authenticated smoke flag false, current authenticated queries succeeded. Separate controlled reboot/recovery not performed; boot-only recovery timer reported inactive/dead. Verify enablement and execution independently before relying on recovery.
+- PostgreSQL 14.25, 2 connections, no deadlocks/blocked queries/invalid indexes/unvalidated constraints; 5 backups, restore_tested=false. No production restore attempted.
+- Caddy running but config validation unavailable_or_invalid; no Caddy change. UFW reports inactive; OCI network security rules not audited. FFmpeg not installed, worker service missing and render_root_not_configured; 979372 KiB RAM, ~399220 KiB available at sample. No server-side render artifact inventory. No package changes.
+
+## Backend
+Production remains candidate-a5887a32-20261215-145243. Source blobs match release candidate baseline. Deployment 321c083d34b46e2c6fda00ee115e16e36eb12045 journal completed=false, rolled_back=false; exit 1/CalledProcessError on Dec 16 17:14:48 UTC. Backup encrypted 15306 bytes exists. API PID/start predate failed deploy, narrowing possible failure to pre-switch backup/verification/cleanup (inference, not proven exact subprocess). Logs expose only category. Do not blindly retry or delete journal.
+- Next backend code candidate cf8cbe4e82b4207aef8bbd53f3b78d5317b14239, CI [50105727354](https://github.com/pethersonzada/ai-video-creator-backend/actions/runs/50105727354), 34 tests including isolated PostgreSQL, not deployed.
+- Root diagnostic candidate c9c951ab34b3d7375ed3a5beab492c944ff9a268 on infra/mcp-release-retry-diagnostics, CI [50104800520](https://github.com/pethersonzada/ai-video-creator-backend/actions/runs/50104800520). Independent review required; not remotely installed. No bypass of root controls.
+- Historical six failed storyboard jobs (rate_limit, invalid_storyboard, incomplete_output, circuit_open), two successful outlines; no fresh external AI job validated on production.
+
+## Web
+[PR 16](https://github.com/pethersonzada/ai-video-creator-frontend/pull/16), code 1a218e5a3e4c1532c97dcf8be2cc04cb1c29b243; final test revision a81ec4c7cd8b1bf38e01614b7709c4241430b552. [CI 50342313943](https://github.com/pethersonzada/ai-video-creator-frontend/actions/runs/50342313943): 26/26 unit tests; production build; actual Chromium disabled-WebGL and active-context-loss tests both PASS; storyboard preserved and playback disabled, failed export cannot falsely report success. PR not merged at this checkpoint.
+
+## Fresh independently decoded film
+Original authored storyboard "A última mensagem do farol", three shots; no external provider and no historic video used. Dedicated Ateliê renderer, Kokoro FP32, checked local voice model hashes. [Commit f13bca0](https://github.com/pethersonzada/ai-video-creator-frontend/commit/f13bca0b6736a2d753e320b351440f7cb677b38a), [CI 50341424693](https://github.com/pethersonzada/ai-video-creator-frontend/actions/runs/50341424693), [artifact 17246667841](https://github.com/pethersonzada/ai-video-creator-frontend/actions/runs/50341424693/artifacts/17246667841).
+- MP4 SHA256 `049d8bb86ed705caa55ce6fd9e2271932151ee2d5b6a71a9df81c7bbb01f9ff7`; 1603979 bytes, H.264 720x1280 30fps, 340 frames, 11.333s, AAC stereo 48kHz, audio duration 11.333s; A/V drift -0.333ms, 3 nonoverlapping SRT cues, -19.85 LUFS, -2.37 dBTP. CI and independent ffmpeg full decoding passed. Visual contact sheet checked: consistent character, generic relay interiors and limited gestures; not full narrative visual fidelity. No assertion of audio perceptual quality or production end-to-end.
+- APK35 unsigned build CI [50104049137](https://github.com/pethersonzada/ai-video-creator-frontend/actions/runs/50104049137), unchanged. Requires existing-key signing and device validation; do not replace signing key or publish unsigned package.
+
+## Remaining production gates
+Independent privileged review, diagnosis of failed backup stage, approved backend deployment and rollback; backup restore rehearsal; reviewed units for job generation/publish if desired; actual provider generation and new user-flow MP4; APK signature and real device installation; quality improvements to scene semantics/animation and long-duration rendering. No paid services or BeVans changes.
