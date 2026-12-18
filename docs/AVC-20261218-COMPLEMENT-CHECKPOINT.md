@@ -1,0 +1,18 @@
+# AVC complement checkpoint — 2026-12-18
+
+## Live Oracle
+V2 already installed. No reinstall, production changes, package installs or backend restart performed. Confirmed backend remains candidate-a5887a32-20261215-145243; historical failed deployment exit 1, without enough retained evidence to identify the exact failed subprocess. 20 independently reviewed roles unprovisioned. FFmpeg/worker absent, render root not configured. An encrypted historical backup exists; presence alone is not a restore test.
+
+## Backend maintenance candidate
+PR #10: https://github.com/pethersonzada/ai-video-creator-backend/pull/10
+Code revision ff665028628f8dfd3076f50ad0ec93685ea60cf6; CI https://github.com/pethersonzada/ai-video-creator-backend/actions/runs/50370089762 (69 unit tests, actual disposable PostgreSQL 14 encrypted backup/restore rehearsal and tamper rejection).
+Reproduced GPG long GNUPGHOME socket-path failure in a local sandbox. Fixed short private GNUPGHOME and added complete decrypt validation before catalog inspection; sanitized phase-specific deployment failure diagnostics. This is a reproducible failure mode, not proof that the historical Oracle failure had the same cause.
+Installer revision f9e0d4afaa537701d4d2bab930aaa4836c03b3c0; install-complement.py SHA256 eb9a5d0544a0a1ca24f62a8e19d499ace905646cb318b9c23560cd23a0a64cb1. Installer CI https://github.com/pethersonzada/ai-video-creator-backend/actions/runs/50370721262 validates 23 payload hashes and three disposable installer fixtures including rollback and refusal of changed baseline. Full integration repeated in run 50370721264.
+**Not approved for root installation yet.** Independent review required. Provisions only fixed restore_rehearsal role, not the remaining 19 roles, no production restore. Systemd confinement checked statically; live runtime and reboot recovery untested. Installer abrupt interruption recovery requires independent manual --recover. Locked dedicated account may remain after rollback. Do not treat CI as independent security review or install before that review.
+
+## Web recovery
+PR https://github.com/pethersonzada/ai-video-creator-frontend/pull/17, head 00302fc41411cc551f0f0ff623ba0180851a87b2. Fixes automatic server cancellation on network polling failure/deadline, avoids ambiguous POST duplication, retains job ID in session for same request, adds explicit confirmed cancel and friendly provider error messages. 31 tests + Vite build in run 50371035657. PR runs 50371193706 (browser recovery acceptance) and 50371193685 (remote job regression) successful. Production publication subject to owner approval; previous production revision ada9117578a73960d925b30e2938e56a91954861 was READY at time of inspection.
+
+## Remaining release gates
+Backend ordered candidate cf8cbe4e82b4207aef8bbd53f3b78d5317b14239 had CI PostgreSQL validation 50105727354, but restore rehearsal and exact deployment diagnosis on Oracle remain gates. No live provider-generated MP4 in this turn; previous CI video is technical evidence only. With ~956 MiB RAM and 2 GiB swap, no production rendering load test without approved bounded resources.
+Android unsigned APK35 CI 50104049137, artifact 17140985230; APK SHA256 097181a5277232c357d42aa28a6c4cc94a5b3588208f97ef224051f9def210a5. Public assetlinks certificate expectation 4D:19:23:7B:B2:63:14:7A:7D:25:2C:B0:D8:E6:4E:0C:28:DD:62:1D:1F:89:9E:29:B2:31:57:26:90:10:16:A2 is not independently verified against APK34 or original keystore. No new signing key. Reviewed signer and verified artifact ingress absent; signing/publication pending. No paid services, no BeVans access.
