@@ -1,0 +1,33 @@
+name: AVC complement installer acceptance
+on:
+  push:
+    branches: [infra/avc-complement-restore-20261218]
+    paths: ['deploy/auth0-mcp/install-complement.py','deploy/auth0-mcp/test_complement_installer.py','.github/workflows/avc-complement-installer.yml']
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable payload and workflow hashes
+        working-directory: deploy/auth0-mcp
+        run: |
+          python3 - <<'PY'
+          import hashlib,importlib.util,subprocess
+          spec=importlib.util.spec_from_file_location("installer","install-complement.py")
+          i=importlib.util.module_from_spec(spec);spec.loader.exec_module(i)
+          for n,h in i.AFTER.items():
+              raw=subprocess.check_output(["git","show",i.REV+":deploy/auth0-mcp/"+n])
+              assert hashlib.sha256(raw).hexdigest()==h,n
+          raw=subprocess.check_output(["git","show",i.REV+":"+i.WORKFLOW])
+          assert hashlib.sha256(raw).hexdigest()==i.WORKFLOW_SHA
+          print("Verified immutable manifest",len(i.AFTER),"files")
+          PY
+      - name: Root-owned disposable installer fixtures (systemctl mocked)
+        working-directory: deploy/auth0-mcp
+        run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest -v test_complement_installer
