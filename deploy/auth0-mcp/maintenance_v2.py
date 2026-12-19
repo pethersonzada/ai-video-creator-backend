@@ -1,5 +1,5 @@
 """Fixed, bounded AVC diagnostics. No caller-provided commands, paths, SQL or URLs."""
-import hashlib, json, os, re, socket, ssl, time
+import hashlib, json, os, re, socket, ssl, time, uuid
 from pathlib import Path
 import release_control as release
 
@@ -137,7 +137,73 @@ ROLES={
 SCOPES["reviewed_inventory"]="infra:system"
 SCOPES["reviewed_results"]="infra:system"
 TRUST=Path("/etc/avc-auth0-mcp/reviewed")
-def plan(role,run):
+# Parameterized roles use only fixed identifiers and a closed render profile.
+# Application account authorization belongs to the independently configured
+# payload; never accept a caller-selected account, URL, source path or command.
+PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android"}
+
+def validate_parameters(role, parameters):
+    if type(parameters) is not dict:
+        raise ValueError("parameters")
+    if role not in PARAMETER_ROLES:
+        if parameters:
+            raise ValueError("unexpected parameters")
+        return {}
+    keys = {
+        "job_generate": {"job_id", "profile"},
+        "job_cancel": {"job_id"},
+        "job_resume": {"job_id"},
+        "publish_android": {"artifact_sha256", "version_code"},
+    }[role]
+    if set(parameters) != keys:
+        raise ValueError("parameter schema")
+    out = dict(parameters)
+    if "job_id" in keys:
+        value = out["job_id"]
+        if type(value) is not str or len(value) != 36:
+            raise ValueError("job id")
+        try:
+            if str(uuid.UUID(value)) != value or uuid.UUID(value).int == 0:
+                raise ValueError("job id")
+        except (ValueError, AttributeError):
+            raise ValueError("job id") from None
+    if "profile" in keys and out["profile"] not in ("economy-720", "cinema-720"):
+        raise ValueError("profile")
+    if "artifact_sha256" in keys:
+        if type(out["artifact_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}",out["artifact_sha256"]):
+            raise ValueError("artifact hash")
+        if type(out["version_code"]) is not int or not 1 <= out["version_code"] <= 2100000000:
+            raise ValueError("version code")
+    return out
+
+def approved_path(role):
+    if role not in PARAMETER_ROLES:
+        raise ValueError("role")
+    return CONTROL / ("review-approved-" + role + ".json")
+
+def stage_parameters(role, record):
+    dest = approved_path(role)
+    if os.path.lexists(dest):
+        old = json.loads(release.secure_read(dest,8192))
+        if type(old.get("expires")) is not int or old["expires"] >= time.time():
+            raise ValueError("approval already staged")
+        dest.unlink()
+    release.atomic(dest,json.dumps(record,sort_keys=True,separators=(",",":")).encode())
+
+def consume_parameters(role,run):
+    # Called only by the root-owned reviewed payload, under the shared ops lock.
+    dest = approved_path(role)
+    record = json.loads(release.secure_read(dest,8192))
+    # The unit is activating now, so it must verify immutable contents without
+    # requiring an inactive state (the broker already checked it before start).
+    current = plan(role,run,executing=True)
+    if set(record) != {"plan","parameters","expires"} or record["plan"] != current or type(record["expires"]) is not int or not time.time() < record["expires"] <= current["expires"]:
+        raise ValueError("approval")
+    parameters = validate_parameters(role,record["parameters"])
+    dest.unlink()
+    return parameters
+
+def plan(role,run,executing=False):
     if role not in ROLES:raise ValueError("role")
     name="avc-reviewed-"+role.replace("_","-")+".service"
     path=Path("/etc/systemd/system")/name
@@ -159,7 +225,7 @@ def plan(role,run):
         if h.hexdigest()!=p["artifact_sha256"]:raise ValueError("artifact")
     fields=run("/usr/bin/systemctl","show",name,"--property=FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,Type,LoadState")
     d=dict(line.split("=",1) for line in fields.splitlines() if "=" in line)
-    if d.get("ActiveState") not in ("inactive","failed") or any(d.get(k)!=v for k,v in
+    if d.get("ActiveState") not in (("activating",) if executing else ("inactive","failed")) or any(d.get(k)!=v for k,v in
         {"LoadState":"loaded","Type":"oneshot","FragmentPath":str(path),"DropInPaths":"","NeedDaemonReload":"no"}.items()):raise ValueError("unit state")
     return {**p,"unit":name,"plan_sha256":release.digest(raw)}
 def reviewed(req,scopes,run):
@@ -167,14 +233,16 @@ def reviewed(req,scopes,run):
     role=req["operation"]
     if role not in ROLES or not {"infra:read","infra:"+ROLES[role]}<=scopes:raise ValueError("scope")
     preparing=req["kind"]=="review_prepare"
-    if set(req)!=({"kind","operation","token"} if preparing else {"kind","operation","token","confirmation"}):raise ValueError("request")
+    allowed={"kind","operation","token"} if preparing else {"kind","operation","token","confirmation"}
+    if set(req)!=allowed and not (preparing and set(req)==allowed|{"parameters"}):raise ValueError("request")
+    parameters=validate_parameters(role,req.get("parameters",{})) if preparing else None
     with (CONTROL/"ticket.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         p=plan(role,run)
         ticket=CONTROL/"reviewed-pending.json"
         if preparing:
             token="CONFIRM "+role+" "+secrets.token_hex(16)
-            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"])}
+            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"]),"parameters":parameters}
             release.atomic(ticket,json.dumps(record).encode())
             return {**record,"requires_explicit_owner_approval":True}
         t=json.loads(release.secure_read(ticket,8192))
@@ -185,9 +253,16 @@ def reviewed(req,scopes,run):
         for service in others:
             if run("/usr/bin/systemctl","show",service,"-p","ActiveState","--value") not in ("inactive","failed"):
                 raise ValueError("maintenance active")
+        parameters=validate_parameters(role,t.get("parameters",{}))
+        if role in PARAMETER_ROLES:
+            stage_parameters(role,{"plan":p,"parameters":parameters,"expires":t["expires"]})
         ticket.unlink()
-        run("/usr/bin/systemctl","start","--no-block",p["unit"])
-        return {"accepted":True,"completed":False,"plan":p}
+        try:
+            run("/usr/bin/systemctl","start","--no-block",p["unit"])
+        except BaseException:
+            if role in PARAMETER_ROLES:approved_path(role).unlink(missing_ok=True)
+            raise
+        return {"accepted":True,"completed":False,"plan":p,"parameters":parameters}
 
 def reviewed_results(unit):
     results={}

@@ -206,12 +206,13 @@ def ticket(kind,op,confirmation=None):
         return {"operation":op,"accepted":True,"completed":False,"unit":UNITS[op],"check":"operation_status"}
 
 def handle(req):
-    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest"}:raise ValueError("invalid request")
+    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest","parameters"}:raise ValueError("invalid request")
     scopes=authenticate(req["token"])
     op=req["operation"];kind=req["kind"]
     if kind in ("review_prepare","review_execute"):
         import maintenance_v2
         return maintenance_v2.reviewed(req,scopes,run)
+    if "parameters" in req:raise ValueError("unexpected parameters")
     if kind in ("prepare_adapter","execute_adapter"):
         if not {READ,"infra:system"}<=scopes:raise ValueError("scope")
         if kind=="prepare_adapter":
