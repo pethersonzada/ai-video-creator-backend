@@ -1,0 +1,34 @@
+"""Install fixed renderer dependencies from system-configured signed Ubuntu APT.
+Never accept package names, versions, sources, paths or options from MCP."""
+import fcntl, os, subprocess, sys
+HOST="instance-hunter-amd-84a37a26"
+PACKAGES=("ffmpeg","nodejs","npm")
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root","DEBIAN_FRONTEND":"noninteractive"}
+# Ubuntu metadata/signatures are checked by APT. No remote repository addition;
+# no upgrades of existing installed packages, no removals, no unauthenticated packages.
+BASE=("/usr/bin/apt-get","-o","APT::Get::AllowUnauthenticated=false","-o","Acquire::AllowInsecureRepositories=false",
+      "-o","Acquire::AllowDowngradeToInsecureRepositories=false","-o","DPkg::Lock::Timeout=10",
+      "--no-install-recommends","--no-upgrade","--no-remove")
+def run(*args,timeout=45):
+    return subprocess.run(args,cwd="/",env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,check=True,timeout=timeout).stdout.decode("utf-8","replace")
+def validate_simulation(raw):
+    # apt-get -s reports existing-package upgrades with [old-version].
+    for line in raw.splitlines():
+        if line.startswith("Remv ") or (line.startswith("Inst ") and "[" in line.split(" (",1)[0]):
+            raise RuntimeError("package plan would change existing packages")
+def main():
+    if os.geteuid()!=0 or os.uname().nodename!=HOST or len(sys.argv)!=1:raise RuntimeError("host")
+    os.umask(0o077)
+    with open("/run/lock/ai-video-ops.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        # Refuse an unsatisfied dependency rather than changing the installed base.
+        validate_simulation(run(*BASE,"-s","install",*PACKAGES))
+        run(*BASE,"-y","install",*PACKAGES,timeout=600)
+        for tool in ("/usr/bin/ffmpeg","/usr/bin/ffprobe","/usr/bin/node","/usr/bin/npm"):
+            run(tool,"-version" if "ff" in tool else "--version")
+if __name__=="__main__":
+    try:main()
+    except Exception:
+        print("Reviewed renderer dependency install failed",flush=True)
+        raise SystemExit(1)

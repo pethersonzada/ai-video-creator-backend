@@ -20,35 +20,49 @@ class InstallerTests(unittest.TestCase):
             (self.dest/n).write_bytes(("old:"+n).encode())
             (self.stage/n).write_bytes(("new:"+n).encode())
             old[n]=i.sha((self.dest/n).read_bytes());new[n]=i.sha((self.stage/n).read_bytes())
-        for n in (i.PAYLOAD,i.UNIT):
+        for n in (name for role in i.ROLES for name in i.role_assets(role)):
             (self.stage/n).write_bytes(("new:"+n).encode());new[n]=i.sha((self.stage/n).read_bytes())
         self.old=old
         for key,val in {"DEST":self.dest,"TRUST":self.trust,"SYSTEM":self.system,"BEFORE":old,"AFTER":new}.items():
             p=patch.object(i,key,val);p.start();self.addCleanup(p.stop)
         def fake(*args,**kw):
             if args[:2]==("systemctl","show"):
-                return "FragmentPath="+str(self.system/i.UNIT)+"\nDropInPaths=\nNeedDaemonReload=no\nType=oneshot\nLoadState=loaded"
+                return "FragmentPath="+str(self.system/args[2])+"\nDropInPaths=\nNeedDaemonReload=no\nType=oneshot\nLoadState=loaded"
             return ""
         for key,val in {"run":fake,"idle":lambda:None,"account":lambda:None,"ready":lambda:None}.items():
             p=patch.object(i,key,val);p.start();self.addCleanup(p.stop)
         p=patch.object(i.signal,"signal");p.start();self.addCleanup(p.stop)
     def test_apply_and_manual_restore(self):
         i.apply(self.stage,self.backup)
-        self.assertTrue((self.trust/(i.ROLE+".json")).exists())
-        self.assertTrue((self.system/i.UNIT).exists())
+        for role in i.ROLES:
+            payload,unit=i.role_assets(role)
+            self.assertTrue((self.trust/(role+".json")).exists())
+            self.assertTrue((self.system/unit).exists())
         i.restore(self.backup)
         i.verify(self.dest,self.old)
-        self.assertFalse((self.trust/(i.ROLE+".json")).exists())
-        self.assertFalse((self.system/i.UNIT).exists())
+        for role in i.ROLES:
+            payload,unit=i.role_assets(role)
+            self.assertFalse((self.trust/(role+".json")).exists())
+            self.assertFalse((self.system/unit).exists())
     def test_failed_readiness_rolls_back(self):
         with patch.object(i,"ready",side_effect=[RuntimeError("fixture failure"),None]):
             with self.assertRaises(RuntimeError):i.apply(self.stage,self.backup)
         i.verify(self.dest,self.old)
-        self.assertFalse((self.trust/i.PAYLOAD).exists())
-        self.assertFalse((self.system/i.UNIT).exists())
+        for role in i.ROLES:
+            payload,unit=i.role_assets(role)
+            self.assertFalse((self.trust/payload).exists())
+            self.assertFalse((self.system/unit).exists())
     def test_third_party_source_change_refused(self):
         i.apply(self.stage,self.backup)
         (self.dest/i.CHANGES[0]).write_bytes(b"foreign")
         with self.assertRaises(RuntimeError):i.restore(self.backup)
         self.assertEqual((self.dest/i.CHANGES[0]).read_bytes(),b"foreign")
+    def test_incomplete_manifest_refused_before_changes(self):
+        payload,unit=i.role_assets(i.ROLES[-1])
+        del i.AFTER[payload]
+        with self.assertRaisesRegex(RuntimeError,"Incomplete role manifest"):
+            i.apply(self.stage,self.backup)
+        self.assertFalse(list(self.trust.iterdir()))
+        self.assertFalse(list(self.system.iterdir()))
+        i.verify(self.dest,self.old)
 if __name__=="__main__":unittest.main()

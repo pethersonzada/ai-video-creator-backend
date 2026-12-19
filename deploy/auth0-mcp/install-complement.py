@@ -16,11 +16,17 @@ SYSTEM=Path("/etc/systemd/system")
 TRUST=Path("/etc/avc-auth0-mcp/reviewed")
 MCP="avc-auth0-mcp.service"
 SOCK="avc-admin-broker.socket"
-ROLE="restore_rehearsal"
-UNIT="avc-reviewed-restore-rehearsal.service"
-PAYLOAD=ROLE+".payload"
+# All required roles must be pinned together in the final immutable manifest.
+ROLES=("worker_start","worker_stop","worker_restart","package_upgrade","worker_release","worker_revert","migration","restore_rehearsal","publish_android","job_generate","job_cancel","job_resume","project_apply","project_restore")
+def role_assets(role):
+    if role not in ROLES:raise ValueError("Unexpected role")
+    return role+".payload","avc-reviewed-"+role.replace("_","-")+".service"
+def require_complete():
+    for role in ROLES:
+        for name in role_assets(role):
+            check(name in AFTER and len(AFTER[name])==64,"Incomplete role manifest: "+name)
 USER="avc-restore"
-CHANGES=("broker.py","release_control.py","maintenance_v2.py")
+CHANGES=("broker.py","release_control.py","maintenance_v2.py","update_tools.py")
 BEFORE={
     "adapter_update.py": "2a1129835e8784e4f2c238425997d6bd0e440e28d2d3920c44aab843597859fb",
     "admin_tools.py": "9fd539ccbc3025d2d6246ccc671636748111c748264736fb761575478f27ccdf",
@@ -89,7 +95,9 @@ def lock(p):
     check(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,"Unsafe lock")
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 def idle():
-    if (SYSTEM/UNIT).exists():check(run("systemctl","show",UNIT,"-p","ActiveState","--value") in ("inactive","failed"),"Rehearsal active")
+    for role in ROLES:
+        _,unit=role_assets(role)
+        if (SYSTEM/unit).exists():check(run("systemctl","show",unit,"-p","ActiveState","--value") in ("inactive","failed"),"Reviewed role active "+role)
     for unit in ("avc-admin-restart","avc-admin-backup","avc-admin-deploy","avc-admin-rollback",
                  "avc-mcp-adapter-update","avc-mcp-adapter-recover"):
         check(run("systemctl","show",unit+".service","-p","ActiveState","--value") in ("inactive","failed"),"Unit busy "+unit)
@@ -137,7 +145,7 @@ def stage(d):
     d.chmod(0o755)
     subprocess.run(["/usr/sbin/runuser","-u","avc-auth0-mcp","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",
         "HOME=/nonexistent",str(DEST/"venv/bin/python"),"-B","-m","unittest","-q","test_adapter_update",
-        "test_release_control","test_admin","test_policy","test_server","test_nginx"],check=True,cwd=d,env=ENV,timeout=100)
+        "test_release_control","test_admin","test_policy","test_server","test_nginx","test_review_parameters","test_complement_roles","test_reviewed_payloads"],check=True,cwd=d,env=ENV,timeout=100)
     verify(d,AFTER)
 def sync(d):
     fd=os.open(d,os.O_DIRECTORY)
@@ -164,9 +172,12 @@ def journal():
 def preflight():
     for d in (DEST,STATE,STATE/"adapter-update",BACKUPS,SYSTEM,TRUST,TRUST.parent):safe(d)
     verify(DEST,BEFORE);verify(SYSTEM,UNITS)
-    check(not any(os.path.lexists(p) for p in (TRUST/(ROLE+".json"),TRUST/PAYLOAD,SYSTEM/UNIT,journal())),"Complement already present or recovery required")
+    require_complete()
+    check(not os.path.lexists(journal()),"Complement journal exists; recovery required")
     check(not list(TRUST.glob("*.json")),"Unexpected reviewed role; independent review required")
-    check(not (SYSTEM/(UNIT+".d")).exists(),"Unexpected unit drop-in")
+    for role in ROLES:
+        payload,unit=role_assets(role)
+        check(not any(os.path.lexists(p) for p in (TRUST/(role+".json"),TRUST/payload,SYSTEM/unit,SYSTEM/(unit+".d"))),"Unexpected reviewed role asset "+role)
     check(Path("/usr/lib/postgresql/14/bin/initdb").is_file(),"PostgreSQL 14 binaries unavailable")
     idle();ready()
 def account():
@@ -175,37 +186,49 @@ def account():
         run("/usr/sbin/useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/usr/sbin/nologin",USER)
         u=pwd.getpwnam(USER)
     check(0<u.pw_uid<1000 and u.pw_shell=="/usr/sbin/nologin" and u.pw_dir=="/nonexistent" and set(os.getgrouplist(USER,u.pw_gid))=={u.pw_gid},"Unsafe rehearsal user")
-def manifest():
-    return {"role":ROLE,"revision":REV,"unit_sha256":AFTER[UNIT],"artifact_sha256":AFTER[PAYLOAD],"expires":int(time.time())+30*86400}
-def write_manifest(d):
-    p=d/(ROLE+".json")
-    p.write_text(json.dumps(manifest(),sort_keys=True)+"\n");p.chmod(0o600)
+def manifest(role):
+    payload,unit=role_assets(role)
+    return {"role":role,"revision":REV,"unit_sha256":AFTER[unit],"artifact_sha256":AFTER[payload],"expires":int(time.time())+30*86400}
+def write_manifest(d,role):
+    p=d/(role+".json")
+    p.write_text(json.dumps(manifest(role),sort_keys=True)+"\n");p.chmod(0o600)
     replace(p,TRUST/p.name)
-def remove_new(path,expected=None):
+def check_new(path,expected=None,role=None):
     if not os.path.lexists(path):return
     st=path.lstat()
     check(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,"Unsafe recovery target")
     if expected:check(sha(path.read_bytes())==expected,"Recovery target changed")
     else:
         m=json.loads(path.read_bytes())
-        check(set(m)==set(manifest()) and all(m[k]==v for k,v in manifest().items() if k!="expires"),"Manifest changed")
-    path.unlink();sync(path.parent)
+        check(role in ROLES and set(m)==set(manifest(role)) and all(m[k]==v for k,v in manifest(role).items() if k!="expires"),"Manifest changed")
+    return True
+def remove_new(path,expected=None,role=None):
+    if check_new(path,expected,role):path.unlink();sync(path.parent)
 def restore(backup):
     safe(backup);verify(backup,{n:BEFORE[n] for n in CHANGES})
     # Do not overwrite a third-party edit in an interrupted transaction.
     for n in CHANGES:
         p=DEST/n
         check(not p.is_symlink() and sha(p.read_bytes()) in (BEFORE[n],AFTER[n]),"Recovery source changed")
+    # Check the complete rollback set before changing any file or stopping MCP.
+    for role in ROLES:
+        payload,unit=role_assets(role)
+        check_new(TRUST/(role+".json"),role=role)
+        check_new(TRUST/payload,AFTER[payload])
+        check_new(SYSTEM/unit,AFTER[unit])
     run("systemctl","stop",MCP,SOCK)
-    remove_new(TRUST/(ROLE+".json"))
-    remove_new(TRUST/PAYLOAD,AFTER[PAYLOAD])
-    remove_new(SYSTEM/UNIT,AFTER[UNIT])
+    for role in ROLES:
+        payload,unit=role_assets(role)
+        remove_new(TRUST/(role+".json"),role=role)
+        remove_new(TRUST/payload,AFTER[payload])
+        remove_new(SYSTEM/unit,AFTER[unit])
     for n in CHANGES:replace(backup/n,DEST/n)
     verify(DEST,BEFORE)
     run("systemctl","daemon-reload")
     run("systemctl","start",SOCK,MCP)
     ready();log(backup,"ROLLED_BACK")
 def apply(d,backup):
+    require_complete()
     for n in CHANGES:replace(DEST/n,backup/n)
     verify(backup,{n:BEFORE[n] for n in CHANGES})
     log(backup,"PREPARED")
@@ -214,15 +237,21 @@ def apply(d,backup):
         idle();verify(DEST,BEFORE)
         account()
         for n in CHANGES:replace(d/n,DEST/n)
-        (d/PAYLOAD).chmod(0o600)
-        replace(d/PAYLOAD,TRUST/PAYLOAD)
-        replace(d/UNIT,SYSTEM/UNIT)
+        for role in ROLES:
+            payload,unit=role_assets(role)
+            (d/payload).chmod(0o600)
+            replace(d/payload,TRUST/payload)
+            replace(d/unit,SYSTEM/unit)
         verify(DEST,{**BEFORE,**{n:AFTER[n] for n in CHANGES}})
-        verify(TRUST,{PAYLOAD:AFTER[PAYLOAD]});verify(SYSTEM,{UNIT:AFTER[UNIT]})
+        for role in ROLES:
+            payload,unit=role_assets(role)
+            verify(TRUST,{payload:AFTER[payload]});verify(SYSTEM,{unit:AFTER[unit]})
         run("systemctl","daemon-reload")
-        state=dict(x.split("=",1) for x in run("systemctl","show",UNIT,"--property=FragmentPath,DropInPaths,NeedDaemonReload,Type,LoadState").splitlines() if "=" in x)
-        check(state=={"FragmentPath":str(SYSTEM/UNIT),"DropInPaths":"","NeedDaemonReload":"no","Type":"oneshot","LoadState":"loaded"},"Unexpected unit state")
-        write_manifest(d)
+        for role in ROLES:
+            _,unit=role_assets(role)
+            state=dict(x.split("=",1) for x in run("systemctl","show",unit,"--property=FragmentPath,DropInPaths,NeedDaemonReload,Type,LoadState").splitlines() if "=" in x)
+            check(state=={"FragmentPath":str(SYSTEM/unit),"DropInPaths":"","NeedDaemonReload":"no","Type":"oneshot","LoadState":"loaded"},"Unexpected unit state "+role)
+        for role in ROLES:write_manifest(d,role)
         run("systemctl","start",SOCK,MCP)
         ready();log(backup,"APPLIED")
     except BaseException:
@@ -235,6 +264,7 @@ def main():
     check(os.geteuid()==0 and platform.node()==HOST and platform.machine()=="x86_64" and sys.stdin.isatty() and sys.argv[1:] in ([],["--recover"]),"Invalid host or session")
     check('VERSION_ID="22.04"' in Path("/etc/os-release").read_text(),"Unexpected OS")
     for d in (DEST,STATE,STATE/"adapter-update",BACKUPS,SYSTEM,TRUST,TRUST.parent):safe(d)
+    require_complete()
     if sys.argv[1:]==["--recover"]:
         check(input("Digite RECUPERAR-AVC-COMPLEMENTO após revisão independente: ")=="RECUPERAR-AVC-COMPLEMENTO","Cancelled")
         for p in (Path("/run/lock/ai-video-ops.lock"),STATE/"ticket.lock",STATE/"adapter-update/lock"):lock(p)
@@ -242,7 +272,7 @@ def main():
     preflight();ci()
     with tempfile.TemporaryDirectory(prefix="avc-complement-",dir="/var/tmp") as tmp:
         d=Path(tmp);stage(d)
-        print("Complement",REV,"CI",RUN_ID,"Only reviewed restore rehearsal; no package or backend deployment")
+        print("Complement",REV,"CI",RUN_ID,"Roles:",", ".join(ROLES),"No role executed during installation")
         check(input("Após revisão independente digite INSTALAR-AVC-COMPLEMENTO: ")=="INSTALAR-AVC-COMPLEMENTO","Cancelled")
         for p in (Path("/run/lock/ai-video-ops.lock"),STATE/"ticket.lock",STATE/"adapter-update/lock"):lock(p)
         preflight();verify(d,AFTER)

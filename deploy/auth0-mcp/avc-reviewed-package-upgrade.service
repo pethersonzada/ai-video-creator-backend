@@ -1,0 +1,14 @@
+[Unit]
+Description=AVC reviewed package_upgrade
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/package_upgrade.payload
+TimeoutStartSec=720
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+KillMode=control-group
