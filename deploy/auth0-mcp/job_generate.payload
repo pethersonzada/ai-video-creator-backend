@@ -22,6 +22,11 @@ def main(role):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         params=v.consume_parameters(role,lambda *args:subprocess.run(args,env=ENV,cwd="/",stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=10).stdout.decode())
+        if role=="job_generate":
+            config=Path("/var/lib/ai-video-creator/project-config/render-policy.json")
+            allowed=json.loads(secure_read(config,1024))
+            if set(allowed)!={"profiles"} or params["profile"] not in allowed["profiles"]:
+                raise ValueError("profile disabled")
         if OWNER.resolve()!=OWNER:raise ValueError("symlink")
         owner=secure_read(OWNER,100).decode().strip()
         if str(uuid.UUID(owner))!=owner:raise ValueError("owner")

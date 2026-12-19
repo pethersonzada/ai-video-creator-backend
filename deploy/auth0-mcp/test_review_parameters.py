@@ -60,3 +60,21 @@ class ParameterTests(unittest.TestCase):
         self.assertFalse(v.approved_path("job_generate").exists())
 
 if __name__=="__main__":unittest.main()
+
+class CrashApprovalTests(ParameterTests):
+    def test_boot_change_blocks_replay(self):
+        t=v.reviewed(self.request,self.scopes,self.run)
+        e={"token":"fixture","kind":"review_execute","operation":"job_generate","confirmation":t["confirmation"]}
+        with patch.object(v,"boot_id",return_value="new-boot"),self.assertRaises(ValueError):
+            v.reviewed(e,self.scopes,self.run)
+        v.reviewed(e,self.scopes,self.run)
+        with patch.object(v,"boot_id",return_value="new-boot"),self.assertRaises(ValueError):
+            v.consume_parameters("job_generate",self.run)
+
+    def test_interrupted_dispatch_cannot_reuse_ticket(self):
+        t=v.reviewed(self.request,self.scopes,self.run)
+        e={"token":"fixture","kind":"review_execute","operation":"job_generate","confirmation":t["confirmation"]}
+        with patch.object(v,"stage_parameters",side_effect=InterruptedError),self.assertRaises(InterruptedError):
+            v.reviewed(e,self.scopes,self.run)
+        with self.assertRaises(FileNotFoundError):
+            v.reviewed(e,self.scopes,self.run)

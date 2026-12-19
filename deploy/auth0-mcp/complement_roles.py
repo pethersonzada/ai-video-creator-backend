@@ -15,7 +15,7 @@ REQUIRED_ROLES = frozenset({
     "publish_android", "job_generate", "job_cancel", "job_resume",
     "project_apply", "project_restore",
 })
-IMPLEMENTED_ROLES = frozenset({"restore_rehearsal","worker_start","worker_stop","worker_restart","package_upgrade","job_generate","job_cancel","job_resume","publish_android"})
+IMPLEMENTED_ROLES = REQUIRED_ROLES
 
 def unit_name(role):
     if role not in REQUIRED_ROLES:

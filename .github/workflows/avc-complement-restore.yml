@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          python -B -m unittest -q test_adapter_update test_release_control test_admin test_policy test_server test_nginx test_bootstrap_v2 test_review_parameters test_complement_roles test_reviewed_payloads test_render_actions test_android_signing
+          python -B -m unittest -q test_adapter_update test_release_control test_admin test_policy test_server test_nginx test_bootstrap_v2 test_review_parameters test_complement_roles test_reviewed_payloads test_render_actions test_android_signing test_new_reviewed_assets
           python -m py_compile *.payload
           systemd-analyze verify avc-reviewed-*.service
       - name: Authenticated Android delivery regression
@@ -42,3 +42,4 @@ jobs:
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ai_video -c "CREATE TABLE accounts(id integer primary key); CREATE TABLE video_jobs(id integer primary key); INSERT INTO accounts VALUES (1); INSERT INTO video_jobs VALUES (1);"
           sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin avc-restore
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B test_restore_integration.py
+

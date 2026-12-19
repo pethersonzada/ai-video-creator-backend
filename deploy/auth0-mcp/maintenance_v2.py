@@ -140,7 +140,7 @@ TRUST=Path("/etc/avc-auth0-mcp/reviewed")
 # Parameterized roles use only fixed identifiers and a closed render profile.
 # Application account authorization belongs to the independently configured
 # payload; never accept a caller-selected account, URL, source path or command.
-PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android"}
+PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android", "worker_release", "worker_revert", "migration", "project_apply", "project_restore"}
 
 def validate_parameters(role, parameters):
     if type(parameters) is not dict:
@@ -154,6 +154,11 @@ def validate_parameters(role, parameters):
         "job_cancel": {"job_id"},
         "job_resume": {"job_id"},
         "publish_android": {"artifact_sha256", "version_code"},
+        "worker_release": {"revision", "manifest_sha256"},
+        "worker_revert": {"revision", "manifest_sha256"},
+        "migration": {"migration_id"},
+        "project_apply": {"before_sha256", "after_sha256"},
+        "project_restore": {"before_sha256", "after_sha256"},
     }[role]
     if set(parameters) != keys:
         raise ValueError("parameter schema")
@@ -174,7 +179,26 @@ def validate_parameters(role, parameters):
             raise ValueError("artifact hash")
         if type(out["version_code"]) is not int or not 1 <= out["version_code"] <= 2100000000:
             raise ValueError("version code")
+    for key in keys & {"manifest_sha256", "before_sha256", "after_sha256"}:
+        if type(out[key]) is not str or not re.fullmatch("[a-f0-9]{64}",out[key]):
+            raise ValueError("hash")
+    if "before_sha256" in keys and out["before_sha256"] == out["after_sha256"]:
+        raise ValueError("identical hashes")
+    if "revision" in keys and (type(out["revision"]) is not str or not re.fullmatch("[a-f0-9]{40}",out["revision"])):
+        raise ValueError("revision")
+    if "migration_id" in keys and out["migration_id"] != "008_task_recovery":
+        raise ValueError("migration")
     return out
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+def durable_unlink(path, missing_ok=False):
+    path.unlink(missing_ok=missing_ok)
+    import os
+    fd=os.open(path.parent,os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
 
 def approved_path(role):
     if role not in PARAMETER_ROLES:
@@ -185,9 +209,10 @@ def stage_parameters(role, record):
     dest = approved_path(role)
     if os.path.lexists(dest):
         old = json.loads(release.secure_read(dest,8192))
-        if type(old.get("expires")) is not int or old["expires"] >= time.time():
+        if old.get("boot_id")==boot_id() and (type(old.get("expires")) is not int or old["expires"] >= time.time()):
             raise ValueError("approval already staged")
-        dest.unlink()
+        durable_unlink(dest)
+    record={**record,"boot_id":boot_id()}
     release.atomic(dest,json.dumps(record,sort_keys=True,separators=(",",":")).encode())
 
 def consume_parameters(role,run):
@@ -197,10 +222,10 @@ def consume_parameters(role,run):
     # The unit is activating now, so it must verify immutable contents without
     # requiring an inactive state (the broker already checked it before start).
     current = plan(role,run,executing=True)
-    if set(record) != {"plan","parameters","expires"} or record["plan"] != current or type(record["expires"]) is not int or not time.time() < record["expires"] <= current["expires"]:
+    if set(record) != {"plan","parameters","expires","boot_id"} or record["boot_id"]!=boot_id() or record["plan"] != current or type(record["expires"]) is not int or not time.time() < record["expires"] <= current["expires"]:
         raise ValueError("approval")
     parameters = validate_parameters(role,record["parameters"])
-    dest.unlink()
+    durable_unlink(dest)
     return parameters
 
 def plan(role,run,executing=False):
@@ -242,11 +267,11 @@ def reviewed(req,scopes,run):
         ticket=CONTROL/"reviewed-pending.json"
         if preparing:
             token="CONFIRM "+role+" "+secrets.token_hex(16)
-            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"]),"parameters":parameters}
+            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"]),"parameters":parameters,"boot_id":boot_id()}
             release.atomic(ticket,json.dumps(record).encode())
             return {**record,"requires_explicit_owner_approval":True}
         t=json.loads(release.secure_read(ticket,8192))
-        if t["plan"]!=p or t["expires"]<=time.time() or not secrets.compare_digest(t["confirmation"],req["confirmation"]):raise ValueError("approval")
+        if t.get("boot_id")!=boot_id() or t["plan"]!=p or t["expires"]<=time.time() or not secrets.compare_digest(t["confirmation"],req["confirmation"]):raise ValueError("approval")
         from operations import UNITS
         others=list(UNITS.values())+["avc-mcp-adapter-update.service"]
         others.extend("avc-reviewed-"+r.replace("_","-")+".service" for r in ROLES if (TRUST/(r+".json")).is_file())
@@ -254,13 +279,13 @@ def reviewed(req,scopes,run):
             if run("/usr/bin/systemctl","show",service,"-p","ActiveState","--value") not in ("inactive","failed"):
                 raise ValueError("maintenance active")
         parameters=validate_parameters(role,t.get("parameters",{}))
+        durable_unlink(ticket)
         if role in PARAMETER_ROLES:
             stage_parameters(role,{"plan":p,"parameters":parameters,"expires":t["expires"]})
-        ticket.unlink()
         try:
             run("/usr/bin/systemctl","start","--no-block",p["unit"])
         except BaseException:
-            if role in PARAMETER_ROLES:approved_path(role).unlink(missing_ok=True)
+            if role in PARAMETER_ROLES:durable_unlink(approved_path(role),missing_ok=True)
             raise
         return {"accepted":True,"completed":False,"plan":p,"parameters":parameters}
 
@@ -288,3 +313,4 @@ def reviewed_results(unit):
             if valid:results["restore_rehearsal"]["rehearsal"]=record
         except (OSError,ValueError,RuntimeError,TypeError):pass
     return {"reviewed":results}
+

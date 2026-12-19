@@ -107,7 +107,16 @@ def idle():
             check(not p.is_symlink() and p.stat().st_size<=20000,"Invalid ticket")
             check(json.loads(p.read_bytes())["expires"]<time.time(),"Wait for pending approval to expire")
     for role in ROLES:
-        check(not os.path.lexists(STATE/("review-approved-"+role+".json")),"Staged reviewed approval "+role)
+        p=STATE/("review-approved-"+role+".json")
+        if os.path.lexists(p):
+            st=p.lstat()
+            check(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and st.st_size<=8192,"Invalid staged approval")
+            record=json.loads(p.read_bytes())
+            check(type(record.get("expires")) is int,"Invalid approval expiry")
+            check(record["expires"]<time.time() or ("boot_id" in record and record["boot_id"]!=Path("/proc/sys/kernel/random/boot_id").read_text().strip()),"Staged reviewed approval "+role)
+            # Do not mutate approval state during preflight. Stale records cannot
+            # execute and are cleared under the ticket lock during recovery.
+
     for name in ("adapter-update/transaction.json","adapter-update/approved.json","approved-deploy_backend.json","approved-rollback_backend.json"):
         check(not os.path.lexists(STATE/name),"Pending maintenance "+name)
 def ready():
@@ -206,6 +215,21 @@ def check_new(path,expected=None,role=None):
     return True
 def remove_new(path,expected=None,role=None):
     if check_new(path,expected,role):path.unlink();sync(path.parent)
+def recover(backup):
+    safe(backup)
+    marker=backup/"PREPARED"
+    if not os.path.lexists(marker):
+        # No live mutation can precede the durable marker. Verify rather than
+        # attempting restoration with a partial backup.
+        verify(DEST,BEFORE)
+        for role in ROLES:
+            payload,unit=role_assets(role)
+            check(not any(os.path.lexists(p) for p in (TRUST/(role+".json"),TRUST/payload,SYSTEM/unit)),"Unmarked transaction changed host")
+        log(backup,"ABORTED_BEFORE_PREPARED")
+        return
+    check(not marker.is_symlink() and marker.read_text()==REV+"\n","Invalid transaction marker")
+    restore(backup)
+
 def restore(backup):
     safe(backup);verify(backup,{n:BEFORE[n] for n in CHANGES})
     # Do not overwrite a third-party edit in an interrupted transaction.
@@ -233,6 +257,10 @@ def apply(d,backup):
     require_complete()
     for n in CHANGES:replace(DEST/n,backup/n)
     verify(backup,{n:BEFORE[n] for n in CHANGES})
+    marker=backup/"PREPARED"
+    with marker.open("xb") as f:
+        f.write((REV+"\n").encode());f.flush();os.fsync(f.fileno())
+    sync(backup)
     log(backup,"PREPARED")
     try:
         run("systemctl","stop",MCP,SOCK)
@@ -270,7 +298,7 @@ def main():
     if sys.argv[1:]==["--recover"]:
         check(input("Digite RECUPERAR-AVC-COMPLEMENTO após revisão independente: ")=="RECUPERAR-AVC-COMPLEMENTO","Cancelled")
         for p in (Path("/run/lock/ai-video-ops.lock"),STATE/"ticket.lock",STATE/"adapter-update/lock"):lock(p)
-        idle();restore(journal());return
+        idle();recover(journal());return
     preflight();ci()
     with tempfile.TemporaryDirectory(prefix="avc-complement-",dir="/var/tmp") as tmp:
         d=Path(tmp);stage(d)
@@ -284,3 +312,4 @@ def main():
         apply(d,backup)
         print("PASS: verify MCP hashes, reviewed inventory and health; rehearsal requires its own confirmation.")
 if __name__=="__main__":main()
+
