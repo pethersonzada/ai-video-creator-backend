@@ -106,6 +106,8 @@ def idle():
         if p.exists():
             check(not p.is_symlink() and p.stat().st_size<=20000,"Invalid ticket")
             check(json.loads(p.read_bytes())["expires"]<time.time(),"Wait for pending approval to expire")
+    for role in ROLES:
+        check(not os.path.lexists(STATE/("review-approved-"+role+".json")),"Staged reviewed approval "+role)
     for name in ("adapter-update/transaction.json","adapter-update/approved.json","approved-deploy_backend.json","approved-rollback_backend.json"):
         check(not os.path.lexists(STATE/name),"Pending maintenance "+name)
 def ready():

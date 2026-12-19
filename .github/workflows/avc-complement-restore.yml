@@ -25,6 +25,11 @@ jobs:
           python -B -m unittest -q test_adapter_update test_release_control test_admin test_policy test_server test_nginx test_bootstrap_v2 test_review_parameters test_complement_roles test_reviewed_payloads test_render_actions test_android_signing
           python -m py_compile *.payload
           systemd-analyze verify avc-reviewed-*.service
+      - name: Authenticated Android delivery regression
+        run: |
+          python -m venv /tmp/avc-delivery-ci
+          /tmp/avc-delivery-ci/bin/pip install -r requirements.txt
+          /tmp/avc-delivery-ci/bin/python -B -m unittest -q test_android_delivery
       - name: Real PostgreSQL 14 and GPG fixture on disposable runner
         working-directory: deploy/auth0-mcp
         run: |
