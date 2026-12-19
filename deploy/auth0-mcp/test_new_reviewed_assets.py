@@ -75,5 +75,7 @@ class Assets(unittest.TestCase):
         self.assertIn("pg_advisory_xact_lock",m.MIGRATION)
         self.assertIn("schema_migrations",m.MIGRATION)
         self.assertIn("migration checksum mismatch",m.MIGRATION)
+        self.assertIn("DO $avc$ BEGIN",m.MIGRATION)
+        self.assertIn("END $avc$;",m.MIGRATION)
 
 if __name__=="__main__":unittest.main()
