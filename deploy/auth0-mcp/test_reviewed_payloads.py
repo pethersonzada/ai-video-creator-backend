@@ -17,7 +17,7 @@ class PayloadTests(unittest.TestCase):
         m.validate_simulation("Inst ffmpeg (1 Ubuntu:22.04 [amd64])\nConf ffmpeg (1 Ubuntu:22.04 [amd64])")
         for bad in ("Inst libc6 [1] (2 Ubuntu:22.04 [amd64])","Remv postgresql [14]"):
             with self.assertRaises(RuntimeError):m.validate_simulation(bad)
-        self.assertEqual(m.PACKAGES,("ffmpeg","nodejs","npm"))
+        self.assertEqual(m.PACKAGES,("ffmpeg","nodejs","npm","aapt"))
         self.assertIn("--no-remove",m.BASE);self.assertIn("--no-upgrade",m.BASE)
     def test_worker_fixed_identity(self):
         for role in ("worker_start","worker_stop","worker_restart"):

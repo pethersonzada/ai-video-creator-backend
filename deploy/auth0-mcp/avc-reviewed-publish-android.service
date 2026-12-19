@@ -1,0 +1,19 @@
+[Unit]
+Description=AVC reviewed Android artifact signing
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/publish_android.payload
+TimeoutStartSec=240
+MemoryMax=256M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/avc-admin-control /var/lib/ai-video-creator/artifacts /run/lock
+RestrictAddressFamilies=AF_UNIX
+KillMode=control-group

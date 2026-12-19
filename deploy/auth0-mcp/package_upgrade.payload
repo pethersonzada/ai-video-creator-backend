@@ -2,7 +2,7 @@
 Never accept package names, versions, sources, paths or options from MCP."""
 import fcntl, os, subprocess, sys
 HOST="instance-hunter-amd-84a37a26"
-PACKAGES=("ffmpeg","nodejs","npm")
+PACKAGES=("ffmpeg","nodejs","npm","aapt")
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root","DEBIAN_FRONTEND":"noninteractive"}
 # Ubuntu metadata/signatures are checked by APT. No remote repository addition;
 # no upgrades of existing installed packages, no removals, no unauthenticated packages.

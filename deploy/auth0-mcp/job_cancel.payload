@@ -1,0 +1,43 @@
+"""Root wrapper only verifies approval, then executes the task as ai-video."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import uuid
+
+HOST="instance-hunter-amd-84a37a26"
+BASE=Path("/opt/avc-auth0-mcp")
+OWNER=Path("/etc/avc-auth0-mcp/reviewed/render-owner.uuid")
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/nonexistent","LC_ALL":"C"}
+
+def main(role):
+    if os.geteuid()!=0 or os.uname().nodename!=HOST or len(sys.argv)!=1:raise ValueError("host")
+    sys.path.insert(0,str(BASE))
+    import maintenance_v2 as v
+    from release_control import secure_read,current_dir
+    with open("/run/lock/ai-video-ops.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        params=v.consume_parameters(role,lambda *args:subprocess.run(args,env=ENV,cwd="/",stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=10).stdout.decode())
+        if OWNER.resolve()!=OWNER:raise ValueError("symlink")
+        owner=secure_read(OWNER,100).decode().strip()
+        if str(uuid.UUID(owner))!=owner:raise ValueError("owner")
+        # The body is embedded in each payload by the build, not read from a
+        # mutable application directory. Only the unprivileged process imports app modules.
+        current=current_dir()
+        python=current/".venv/bin/python"
+        if not python.is_file():raise ValueError("runtime")
+        env={**ENV,"DATABASE_URL":os.environ["DATABASE_URL"]}
+        subprocess.run(["/usr/sbin/runuser","-u","ai-video","--",str(python),"-I","-c",CHILD],
+            input=json.dumps({"role":role,"parameters":params,"account":owner}).encode(),cwd="/",env=env,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=35,check=True)
+
+CHILD='"""Unprivileged render task operation using the existing tenant and ledger."""\nimport json\nimport os\nimport sys\nimport time\nimport uuid\nfrom pathlib import Path\n\ndef perform(role, parameters, account, root, db_factory, ledger_type, board_type):\n    # Account is a root-operator-selected UUID; never accepted from an MCP request.\n    uid=str(uuid.UUID(account))\n    ident=str(uuid.UUID(parameters["job_id"]))\n    root=Path(root)\n    if root.resolve()!=root or not root.is_dir() or root.stat().st_mode&0o077:\n        raise RuntimeError(\'unsafe render root\')\n    ledger=ledger_type(root)\n    if role=="job_cancel":\n        if ledger.cancel(uid,ident) is None:raise RuntimeError("task unavailable")\n        return\n    heartbeat=Path(root)/"worker.ready"\n    if not heartbeat.is_file() or not 0<=time.time()-heartbeat.stat().st_mtime<=30:\n        raise RuntimeError("worker offline")\n    if role=="job_resume":\n        if not ledger.get(uid,ident):raise RuntimeError("task unavailable")\n        ledger.retry(uid,ident)\n        return\n    if role!="job_generate":raise ValueError("role")\n    # RLS tenant context and explicit account predicate; no privileged DB role.\n    with db_factory() as db:\n        db.execute("SELECT set_config(\'app.account_id\',%s,true)",(uid,))\n        row=db.execute("SELECT result,status FROM video_jobs WHERE account_id=%s AND id=%s",(uid,ident)).fetchone()\n    if not row or row[1]!="succeeded" or not isinstance(row[0],dict) or row[0].get("operation") not in ("episode","scene"):\n        raise RuntimeError("direction unavailable")\n    board=board_type.model_validate(row[0]["production"]).model_dump(exclude_none=True)\n    profile=parameters["profile"]\n    if profile not in ("economy-720","cinema-720"):raise ValueError("profile")\n    if not ledger.for_source(uid,ident,profile):\n        ledger.submit(uid,board,profile,source_job=ident)\n\ndef main():\n    # All parameters are provided by the trusted wrapper on stdin, never\n    # command-line arguments. The application environment is not disclosed.\n    args=json.load(sys.stdin)\n    sys.path.insert(0,"/opt/ai-video-creator/current")\n    import psycopg\n    from render_worker import Ledger\n    from cinema_direction import DirectionBoard\n    perform(args["role"],args["parameters"],args["account"],"/var/lib/ai-video-creator/render",\n            lambda:psycopg.connect(os.environ["DATABASE_URL"],connect_timeout=4,\n                                    options="-c statement_timeout=5000"),Ledger,DirectionBoard)\nif __name__=="__main__":main()\n'
+if __name__=="__main__":
+    try:main("job_cancel")
+    except Exception:
+        print("Reviewed render operation failed",flush=True)
+        raise SystemExit(1)
