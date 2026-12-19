@@ -21,6 +21,7 @@ jobs:
           import hashlib,importlib.util,subprocess
           spec=importlib.util.spec_from_file_location("installer","install-complement.py")
           i=importlib.util.module_from_spec(spec);spec.loader.exec_module(i)
+          i.require_complete()
           for n,h in i.AFTER.items():
               raw=subprocess.check_output(["git","show",i.REV+":deploy/auth0-mcp/"+n])
               assert hashlib.sha256(raw).hexdigest()==h,n
@@ -31,3 +32,4 @@ jobs:
       - name: Root-owned disposable installer fixtures (systemctl mocked)
         working-directory: deploy/auth0-mcp
         run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest -v test_complement_installer
+
