@@ -1,0 +1,21 @@
+[Unit]
+Description=AVC independent complement transaction recovery
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=local-fs.target
+Before=avc-auth0-mcp.service avc-admin-broker.socket
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/complement-recovery/complement_recovery.py
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/avc-auth0-mcp /etc/avc-auth0-mcp/reviewed /etc/systemd/system /var/backups/avc-auth0-mcp /run/lock
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=90

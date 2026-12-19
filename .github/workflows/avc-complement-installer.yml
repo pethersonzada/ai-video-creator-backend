@@ -2,7 +2,7 @@ name: AVC complement installer acceptance
 on:
   push:
     branches: [infra/avc-complement-restore-20261218]
-    paths: ['deploy/auth0-mcp/install-complement.py','deploy/auth0-mcp/test_complement_installer.py','.github/workflows/avc-complement-installer.yml']
+    paths: ['deploy/auth0-mcp/install-complement.py','deploy/auth0-mcp/test_complement_installer.py','deploy/auth0-mcp/complement_recovery.py','deploy/auth0-mcp/test_complement_recovery.py','deploy/auth0-mcp/avc-complement-recovery.service','deploy/auth0-mcp/complement-recovery.conf','.github/workflows/avc-complement-installer.yml']
 permissions:
   contents: read
 jobs:
@@ -31,5 +31,5 @@ jobs:
           PY
       - name: Root-owned disposable installer fixtures (systemctl mocked)
         working-directory: deploy/auth0-mcp
-        run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest -v test_complement_installer
+        run: sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B -m unittest -v test_complement_installer test_complement_recovery
 

@@ -25,6 +25,7 @@ class InstallerTests(unittest.TestCase):
         extra={"worker-launch.py":self.dest,"ai-video-worker.service":self.system}
         for n in extra:
             (self.stage/n).write_bytes(("new:"+n).encode());new[n]=i.sha((self.stage/n).read_bytes())
+        for n in i.GUARD_ASSETS:new[n]="a"*64
         self.old=old
         for key,val in {"DEST":self.dest,"TRUST":self.trust,"SYSTEM":self.system,"BEFORE":old,"AFTER":new,"EXTRA":extra}.items():
             p=patch.object(i,key,val);p.start();self.addCleanup(p.stop)

@@ -29,6 +29,8 @@ def require_complete():
 USER="avc-restore"
 CHANGES=("broker.py","release_control.py","maintenance_v2.py","update_tools.py")
 EXTRA={"worker-launch.py":DEST,"ai-video-worker.service":SYSTEM}
+GUARD=TRUST.parent/"complement-recovery"
+GUARD_ASSETS=("complement_recovery.py","avc-complement-recovery.service","complement-recovery.conf")
 BEFORE={
     "adapter_update.py": "2a1129835e8784e4f2c238425997d6bd0e440e28d2d3920c44aab843597859fb",
     "admin_tools.py": "9fd539ccbc3025d2d6246ccc671636748111c748264736fb761575478f27ccdf",
@@ -201,7 +203,7 @@ def stage(d):
     d.chmod(0o755)
     subprocess.run(["/usr/sbin/runuser","-u","avc-auth0-mcp","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",
         "HOME=/nonexistent",str(DEST/"venv/bin/python"),"-B","-m","unittest","-q","test_adapter_update",
-        "test_release_control","test_admin","test_policy","test_server","test_nginx","test_review_parameters","test_complement_roles","test_reviewed_payloads","test_render_actions","test_android_signing"],check=True,cwd=d,env=ENV,timeout=100)
+        "test_release_control","test_admin","test_policy","test_server","test_nginx","test_review_parameters","test_complement_roles","test_reviewed_payloads","test_render_actions","test_android_signing","test_new_reviewed_assets","test_bootstrap_v2"],check=True,cwd=d,env=ENV,timeout=100)
     verify(d,AFTER)
 def sync(d):
     fd=os.open(d,os.O_DIRECTORY)
@@ -225,11 +227,48 @@ def log(backup,result):
     print(result,backup,flush=True)
 def journal():
     return BACKUPS/("complement-"+REV)
+def durable_marker(backup,name,text):
+    fd,tmp=tempfile.mkstemp(dir=backup)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write((text+"\n").encode());f.flush();os.fsync(f.fileno())
+        os.replace(tmp,backup/name);sync(backup)
+    finally:Path(tmp).unlink(missing_ok=True)
+
+def guard_plan():
+    names=set(CHANGES)|set(EXTRA)|{n for role in ROLES for n in role_assets(role)}
+    return {"revision":REV,"before":BEFORE,"after":{n:AFTER[n] for n in names}}
+
+def guard_paths():
+    return [SYSTEM/"avc-complement-recovery.service",GUARD,*(SYSTEM/(u+".d")/"90-avc-complement-recovery.conf" for u in (MCP,SOCK))]
+
+def install_guard(d):
+    for name in GUARD_ASSETS:check(name in AFTER and len(AFTER[name])==64,"Incomplete recovery asset: "+name)
+    # The independent guard and its plan must be durable before PREPARED.
+    # No changes to the underlying V2 unit files; only two fixed drop-ins.
+    check(not any(os.path.lexists(p) for p in guard_paths()),"Existing recovery guard requires independent review")
+    GUARD.mkdir(mode=0o700);sync(GUARD.parent)
+    replace(d/"complement_recovery.py",GUARD/"complement_recovery.py")
+    plan=d/"guard-plan.json";plan.write_text(json.dumps(guard_plan(),sort_keys=True));plan.chmod(0o600)
+    replace(plan,GUARD/"plan.json")
+    replace(d/"avc-complement-recovery.service",SYSTEM/"avc-complement-recovery.service")
+    for u in (MCP,SOCK):
+        folder=SYSTEM/(u+".d")
+        if not folder.exists():folder.mkdir(mode=0o755);sync(SYSTEM)
+        safe(folder)
+        replace(d/"complement-recovery.conf",folder/"90-avc-complement-recovery.conf")
+    run("systemctl","daemon-reload")
+    for u in (MCP,SOCK):
+        fields=dict(x.split("=",1) for x in run("systemctl","show",u,"--property=Requires,After").splitlines() if "=" in x)
+        check(all("avc-complement-recovery.service" in fields.get(k,"").split() for k in ("Requires","After")),"Recovery guard not loaded")
+    verify(GUARD,{"complement_recovery.py":AFTER["complement_recovery.py"]})
+
 def preflight():
     for d in (DEST,STATE,STATE/"adapter-update",BACKUPS,SYSTEM,TRUST,TRUST.parent):safe(d)
     verify(DEST,BEFORE);verify(SYSTEM,UNITS)
     require_complete()
     check(not os.path.lexists(journal()),"Complement journal exists; recovery required")
+    check(not any(os.path.lexists(p) for p in guard_paths()),"Recovery guard already exists; independent review required")
     check(not any(p.name!="renderer-packages.json" for p in TRUST.glob("*.json")),"Unexpected reviewed role; independent review required")
     for name,root in EXTRA.items():check(not os.path.lexists(root/name),"Unexpected auxiliary asset "+name)
     for role in ROLES:
@@ -328,6 +367,7 @@ def restore(backup):
     for n in CHANGES:replace(backup/n,DEST/n)
     verify(DEST,BEFORE)
     run("systemctl","daemon-reload")
+    durable_marker(backup,"ROLLED_BACK",REV)
     run("systemctl","start",SOCK,MCP)
     ready();log(backup,"ROLLED_BACK")
 def apply(d,backup):
@@ -362,8 +402,9 @@ def apply(d,backup):
             check(state=={"FragmentPath":str(SYSTEM/unit),"DropInPaths":"","NeedDaemonReload":"no","Type":"oneshot","LoadState":"loaded"},"Unexpected unit state "+role)
         verify(DEST,{"worker-launch.py":AFTER["worker-launch.py"]});verify(SYSTEM,{"ai-video-worker.service":AFTER["ai-video-worker.service"]})
         for role in ROLES:write_manifest(d,role)
+        durable_marker(backup,"START_ALLOWED",Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         run("systemctl","start",SOCK,MCP)
-        ready();log(backup,"APPLIED")
+        ready();durable_marker(backup,"COMMITTED",REV);log(backup,"APPLIED")
     except BaseException:
         for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,signal.SIG_IGN)
         try:restore(backup)
@@ -386,6 +427,7 @@ def main():
         check(input("Após revisão independente digite INSTALAR-AVC-COMPLEMENTO: ")=="INSTALAR-AVC-COMPLEMENTO","Cancelled")
         for p in (Path("/run/lock/ai-video-ops.lock"),STATE/"ticket.lock",STATE/"adapter-update/lock"):lock(p)
         preflight();verify(d,AFTER)
+        install_guard(d)
         backup=journal();backup.mkdir(mode=0o700);sync(BACKUPS)
         def interrupted(*args):raise InterruptedError()
         for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,interrupted)
