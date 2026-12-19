@@ -36,8 +36,9 @@ def run(*args,timeout=60):
 
 def directory(path):
     require(path.resolve()==path)
-    st=path.lstat()
-    require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022)
+    for p in (path,*path.parents):
+        st=p.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022)
 
 def trusted(path,limit,private=False):
     directory(path.parent)
@@ -118,12 +119,16 @@ def sign(params):
         def sub(name,user):
             p=work/name;p.mkdir(mode=0o700);os.chown(p,user.pw_uid,user.pw_gid);return p
         s=sub("sign",signer);v=sub("verify",verifier)
-        for original,name in ((source,"input.apk"),(KEY,"owner.p12"),(PASS,"password")):
+        copy_for(source,v/"input.apk",verifier)
+        identity(as_user(verifier,"/usr/bin/aapt","dump","badging",str(v/"input.apk")),version)
+        as_user(verifier,"/usr/bin/zipalign","-p","-f","4",str(v/"input.apk"),str(v/"aligned.apk"))
+        aligned=work/"aligned.apk"
+        import_signed(v/"aligned.apk",aligned,verifier)
+        copy_for(aligned,s/"aligned.apk",signer)
+        for original,name in ((KEY,"owner.p12"),(PASS,"password")):
             copy_for(original,s/name,signer)
         key_certificate(as_user(signer,"/usr/bin/keytool","-list","-v","-storetype","PKCS12",
             "-keystore",str(s/"owner.p12"),"-storepass:file",str(s/"password")))
-        identity(as_user(signer,"/usr/bin/aapt","dump","badging",str(s/"input.apk")),version)
-        as_user(signer,"/usr/bin/zipalign","-p","-f","4",str(s/"input.apk"),str(s/"aligned.apk"))
         as_user(signer,"/usr/bin/apksigner","sign","--ks",str(s/"owner.p12"),"--ks-pass","file:"+str(s/"password"),
             "--key-pass","file:"+str(s/"password"),"--out",str(s/"signed.apk"),str(s/"aligned.apk"))
         # Copy bytes, never follow a signer-supplied link or execute its output.

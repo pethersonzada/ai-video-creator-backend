@@ -43,3 +43,23 @@ jobs:
           sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin avc-restore
           sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B test_restore_integration.py
 
+      - name: Real fixed migration on isolated database
+        working-directory: deploy/auth0-mcp
+        run: |
+          set -euo pipefail
+          sudo -u postgres createdb avc_migration_fixture
+          trap 'sudo -u postgres dropdb --if-exists avc_migration_fixture' EXIT
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture < test-migration-fixture.sql
+          python - <<'PYSQL' > /tmp/avc-migration-fixture.sql
+          from test_reviewed_payloads import module
+          print(module("migration").MIGRATION)
+          PYSQL
+          for attempt in 1 2; do
+            sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture < /tmp/avc-migration-fixture.sql
+          done
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM schema_migrations")" = 1
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM video_jobs WHERE attempt=0")" = 1
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture -c "UPDATE video_jobs SET status='running';"
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM job_events WHERE status='running'")" = 1
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE relname='job_events'")" = t
+          echo "Passed fixed migration twice, preserved job, checksum ledger, trigger and RLS"

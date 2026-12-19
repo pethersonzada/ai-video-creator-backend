@@ -158,8 +158,8 @@ def idle():
             record=json.loads(p.read_bytes())
             check(type(record.get("expires")) is int,"Invalid approval expiry")
             check(record["expires"]<time.time() or ("boot_id" in record and record["boot_id"]!=Path("/proc/sys/kernel/random/boot_id").read_text().strip()),"Staged reviewed approval "+role)
-            # Do not mutate approval state during preflight. Stale records cannot
-            # execute and are cleared under the ticket lock during recovery.
+            # Do not mutate approval state during preflight. Boot-bound stale
+            # records cannot execute; a fresh dispatch replaces them.
 
     for name in ("adapter-update/transaction.json","adapter-update/approved.json","approved-deploy_backend.json","approved-rollback_backend.json"):
         check(not os.path.lexists(STATE/name),"Pending maintenance "+name)
@@ -229,7 +229,7 @@ def preflight():
     verify(DEST,BEFORE);verify(SYSTEM,UNITS)
     require_complete()
     check(not os.path.lexists(journal()),"Complement journal exists; recovery required")
-    check(not any((TRUST/(role+".json")).exists() for role in ROLES),"Unexpected reviewed role; independent review required")
+    check(not any(p.name!="renderer-packages.json" for p in TRUST.glob("*.json")),"Unexpected reviewed role; independent review required")
     for name,root in EXTRA.items():check(not os.path.lexists(root/name),"Unexpected auxiliary asset "+name)
     for role in ROLES:
         payload,unit=role_assets(role)
