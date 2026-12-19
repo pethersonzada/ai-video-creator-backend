@@ -51,6 +51,23 @@ class Assets(unittest.TestCase):
                 m.switch_worker("worker_revert",a)
                 self.assertEqual(json.loads((r/"selection.json").read_text()),{"current":a,"previous":b})
                 with self.assertRaises(RuntimeError):m.switch_worker("worker_revert",a)
+    def test_worker_backend_contract(self):
+        m=module("job_generate")
+        with tempfile.TemporaryDirectory() as t:
+            base=Path(t);current=base/"current";current.mkdir()
+            revision="a"*40
+            release=base/"releases"/revision;release.mkdir(parents=True)
+            files={}
+            for name in ("render_worker.py","cinema_direction.py","render_media.py"):
+                raw=name.encode();(current/name).write_bytes(raw)
+                files["backend/"+name]=hashlib.sha256(raw).hexdigest()
+            raw=json.dumps({"revision":revision,"files":files}).encode()
+            (release/"review.json").write_bytes(raw)
+            (base/"selection.json").write_text(json.dumps({"current":{"revision":revision,"manifest_sha256":hashlib.sha256(raw).hexdigest()}}))
+            reader=lambda p,limit:p.read_bytes()
+            m.verify_compatibility(current,reader,base)
+            (current/"cinema_direction.py").write_text("changed")
+            with self.assertRaises(ValueError):m.verify_compatibility(current,reader,base)
     def test_migration_fixed_atomic_checksum(self):
         m=module("migration")
         self.assertTrue(m.MIGRATION.startswith("BEGIN;"))

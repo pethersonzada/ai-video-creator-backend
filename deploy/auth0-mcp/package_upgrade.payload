@@ -42,6 +42,8 @@ def main():
                 match=re.fullmatch(r"Inst ([^ ]+) \(([^ ]+) .+\)",line)
                 if not match or versions.get(match[1])!=match[2]:raise RuntimeError("unpinned dependency")
         run(*BASE,"-y","install",*specs,timeout=600)
+        for package,version in versions.items():
+            if run("/usr/bin/dpkg-query","-W","-f="+chr(36)+"{Version}",package).strip()!=version:raise RuntimeError("installed version mismatch")
         for tool in ("/usr/bin/ffmpeg","/usr/bin/ffprobe","/usr/bin/node","/usr/bin/npm"):
             run(tool,"-version" if "ff" in tool else "--version")
 if __name__=="__main__":
