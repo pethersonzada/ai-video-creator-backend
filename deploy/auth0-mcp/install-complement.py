@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """One-time independent operator-reviewed complement. Never run through MCP."""
-import fcntl, hashlib, json, os, platform, pwd, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
+import fcntl, hashlib, json, os, platform, pwd, grp, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 REV="ff665028628f8dfd3076f50ad0ec93685ea60cf6"
 RUN_ID=50370089762
@@ -25,8 +25,10 @@ def require_complete():
     for role in ROLES:
         for name in role_assets(role):
             check(name in AFTER and len(AFTER[name])==64,"Incomplete role manifest: "+name)
+    for name in EXTRA:check(name in AFTER and len(AFTER[name])==64,"Incomplete auxiliary manifest: "+name)
 USER="avc-restore"
 CHANGES=("broker.py","release_control.py","maintenance_v2.py","update_tools.py")
+EXTRA={"worker-launch.py":DEST,"ai-video-worker.service":SYSTEM}
 BEFORE={
     "adapter_update.py": "2a1129835e8784e4f2c238425997d6bd0e440e28d2d3920c44aab843597859fb",
     "admin_tools.py": "9fd539ccbc3025d2d6246ccc671636748111c748264736fb761575478f27ccdf",
@@ -95,6 +97,7 @@ def lock(p):
     check(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,"Unsafe lock")
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
 def idle():
+    check(run("systemctl","show","ai-video-worker.service","-p","ActiveState","--value") in ("inactive","failed"),"Worker active")
     for role in ROLES:
         _,unit=role_assets(role)
         if (SYSTEM/unit).exists():check(run("systemctl","show",unit,"-p","ActiveState","--value") in ("inactive","failed"),"Reviewed role active "+role)
@@ -185,18 +188,47 @@ def preflight():
     verify(DEST,BEFORE);verify(SYSTEM,UNITS)
     require_complete()
     check(not os.path.lexists(journal()),"Complement journal exists; recovery required")
-    check(not list(TRUST.glob("*.json")),"Unexpected reviewed role; independent review required")
+    check(not any((TRUST/(role+".json")).exists() for role in ROLES),"Unexpected reviewed role; independent review required")
+    for name,root in EXTRA.items():check(not os.path.lexists(root/name),"Unexpected auxiliary asset "+name)
     for role in ROLES:
         payload,unit=role_assets(role)
         check(not any(os.path.lexists(p) for p in (TRUST/(role+".json"),TRUST/payload,SYSTEM/unit,SYSTEM/(unit+".d"))),"Unexpected reviewed role asset "+role)
     check(Path("/usr/lib/postgresql/14/bin/initdb").is_file(),"PostgreSQL 14 binaries unavailable")
     idle();ready()
-def account():
-    try:u=pwd.getpwnam(USER)
+def account_for(name):
+    try:u=pwd.getpwnam(name)
     except KeyError:
-        run("/usr/sbin/useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/usr/sbin/nologin",USER)
-        u=pwd.getpwnam(USER)
-    check(0<u.pw_uid<1000 and u.pw_shell=="/usr/sbin/nologin" and u.pw_dir=="/nonexistent" and set(os.getgrouplist(USER,u.pw_gid))=={u.pw_gid},"Unsafe rehearsal user")
+        run("/usr/sbin/useradd","--system","--user-group","--no-create-home","--home-dir","/nonexistent","--shell","/usr/sbin/nologin",name)
+        u=pwd.getpwnam(name)
+    check(0<u.pw_uid<1000 and u.pw_shell=="/usr/sbin/nologin" and u.pw_dir=="/nonexistent" and set(os.getgrouplist(name,u.pw_gid))=={u.pw_gid},"Unsafe rehearsal user")
+def account():
+    for name in (USER,"avc-sign","avc-verify"):account_for(name)
+
+def initialize_data():
+    # No adoption or permission widening on existing directories.
+    api=pwd.getpwnam("ai-video")
+    def directory(p,uid,gid,mode):
+        if not os.path.lexists(p):
+            p.mkdir(mode=0o700);os.chown(p,uid,gid);p.chmod(mode);sync(p.parent)
+        st=p.lstat()
+        check(p.resolve()==p and stat.S_ISDIR(st.st_mode) and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(uid,gid,mode),"Unexpected data directory "+str(p))
+    root=Path("/var/lib/ai-video-creator")
+    directory(root,0,0,0o755)
+    directory(root/"artifacts",0,api.pw_gid,0o750)
+    directory(root/"artifacts/incoming",0,0,0o700)
+    directory(root/"render",api.pw_uid,api.pw_gid,0o700)
+    directory(root/"project-config",0,0,0o755)
+    for n in ("incoming","history"):directory(root/"project-config"/n,0,0,0o700)
+    worker=Path("/opt/avc-render")
+    directory(worker,0,0,0o755);directory(worker/"releases",0,0,0o755)
+    for p,raw in ((worker/"selection.json",b'{"current":null,"previous":null}'),
+                  (root/"project-config/render-policy.json",b'{"profiles":["economy-720"]}')):
+        if not os.path.lexists(p):
+            fd=os.open(p,os.O_WRONLY|os.O_EXCL|os.O_CREAT|os.O_NOFOLLOW,0o644)
+            with os.fdopen(fd,"wb") as f:f.write(raw);f.flush();os.fchmod(f.fileno(),0o644);os.fsync(f.fileno())
+            sync(p.parent)
+        check(p.is_file() and not p.is_symlink() and p.stat().st_uid==0 and not p.stat().st_mode&0o022,"Unexpected data config")
+
 def manifest(role):
     payload,unit=role_assets(role)
     return {"role":role,"revision":REV,"unit_sha256":AFTER[unit],"artifact_sha256":AFTER[payload],"expires":int(time.time())+30*86400}
@@ -222,6 +254,7 @@ def recover(backup):
         # No live mutation can precede the durable marker. Verify rather than
         # attempting restoration with a partial backup.
         verify(DEST,BEFORE)
+        for name,root in EXTRA.items():check(not os.path.lexists(root/name),"Unmarked auxiliary file")
         for role in ROLES:
             payload,unit=role_assets(role)
             check(not any(os.path.lexists(p) for p in (TRUST/(role+".json"),TRUST/payload,SYSTEM/unit)),"Unmarked transaction changed host")
@@ -237,6 +270,7 @@ def restore(backup):
         p=DEST/n
         check(not p.is_symlink() and sha(p.read_bytes()) in (BEFORE[n],AFTER[n]),"Recovery source changed")
     # Check the complete rollback set before changing any file or stopping MCP.
+    for name,root in EXTRA.items():check_new(root/name,AFTER[name])
     for role in ROLES:
         payload,unit=role_assets(role)
         check_new(TRUST/(role+".json"),role=role)
@@ -248,6 +282,7 @@ def restore(backup):
         remove_new(TRUST/(role+".json"),role=role)
         remove_new(TRUST/payload,AFTER[payload])
         remove_new(SYSTEM/unit,AFTER[unit])
+    for name,root in EXTRA.items():remove_new(root/name,AFTER[name])
     for n in CHANGES:replace(backup/n,DEST/n)
     verify(DEST,BEFORE)
     run("systemctl","daemon-reload")
@@ -266,6 +301,8 @@ def apply(d,backup):
         run("systemctl","stop",MCP,SOCK)
         idle();verify(DEST,BEFORE)
         account()
+        initialize_data()
+        for name,root in EXTRA.items():replace(d/name,root/name)
         for n in CHANGES:replace(d/n,DEST/n)
         for role in ROLES:
             payload,unit=role_assets(role)
@@ -281,6 +318,7 @@ def apply(d,backup):
             _,unit=role_assets(role)
             state=dict(x.split("=",1) for x in run("systemctl","show",unit,"--property=FragmentPath,DropInPaths,NeedDaemonReload,Type,LoadState").splitlines() if "=" in x)
             check(state=={"FragmentPath":str(SYSTEM/unit),"DropInPaths":"","NeedDaemonReload":"no","Type":"oneshot","LoadState":"loaded"},"Unexpected unit state "+role)
+        verify(DEST,{"worker-launch.py":AFTER["worker-launch.py"]});verify(SYSTEM,{"ai-video-worker.service":AFTER["ai-video-worker.service"]})
         for role in ROLES:write_manifest(d,role)
         run("systemctl","start",SOCK,MCP)
         ready();log(backup,"APPLIED")

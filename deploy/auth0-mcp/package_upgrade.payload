@@ -1,6 +1,7 @@
 """Install fixed renderer dependencies from system-configured signed Ubuntu APT.
 Never accept package names, versions, sources, paths or options from MCP."""
-import fcntl, os, subprocess, sys
+import fcntl, os, subprocess, sys, json, re, hashlib
+from pathlib import Path
 HOST="instance-hunter-amd-84a37a26"
 PACKAGES=("ffmpeg","nodejs","npm","aapt")
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root","DEBIAN_FRONTEND":"noninteractive"}
@@ -23,8 +24,24 @@ def main():
     with open("/run/lock/ai-video-ops.lock","a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         # Refuse an unsatisfied dependency rather than changing the installed base.
-        validate_simulation(run(*BASE,"-s","install",*PACKAGES))
-        run(*BASE,"-y","install",*PACKAGES,timeout=600)
+        sys.path.insert(0,"/opt/avc-auth0-mcp")
+        import maintenance_v2 as v
+        from release_control import secure_read
+        p=v.consume_parameters("package_upgrade",run)
+        raw=secure_read(Path("/etc/avc-auth0-mcp/reviewed/renderer-packages.json"),16384)
+        if hashlib.sha256(raw).hexdigest()!=p["manifest_sha256"]:raise RuntimeError("package manifest")
+        versions=json.loads(raw)
+        if not isinstance(versions,dict) or not set(PACKAGES)<=set(versions) or len(versions)>150:raise RuntimeError("package manifest")
+        if any(not re.fullmatch("[a-z0-9][a-z0-9+.-]{0,95}",k) or type(val) is not str or not re.fullmatch("[0-9][0-9A-Za-z.+:~_-]{0,127}",val) for k,val in versions.items()):
+            raise RuntimeError("package version")
+        specs=tuple(k+"="+val for k,val in sorted(versions.items()))
+        simulation=run(*BASE,"-s","install",*specs)
+        validate_simulation(simulation)
+        for line in simulation.splitlines():
+            if line.startswith("Inst "):
+                match=re.fullmatch(r"Inst ([^ ]+) \(([^ ]+) .+\)",line)
+                if not match or versions.get(match[1])!=match[2]:raise RuntimeError("unpinned dependency")
+        run(*BASE,"-y","install",*specs,timeout=600)
         for tool in ("/usr/bin/ffmpeg","/usr/bin/ffprobe","/usr/bin/node","/usr/bin/npm"):
             run(tool,"-version" if "ff" in tool else "--version")
 if __name__=="__main__":

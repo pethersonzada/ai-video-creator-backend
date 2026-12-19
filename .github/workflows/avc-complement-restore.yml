@@ -24,7 +24,7 @@ jobs:
           umask 077
           python -B -m unittest -q test_adapter_update test_release_control test_admin test_policy test_server test_nginx test_bootstrap_v2 test_review_parameters test_complement_roles test_reviewed_payloads test_render_actions test_android_signing test_new_reviewed_assets
           python -m py_compile *.payload
-          systemd-analyze verify avc-reviewed-*.service
+          systemd-analyze verify avc-reviewed-*.service ai-video-worker.service
       - name: Authenticated Android delivery regression
         run: |
           python -m venv /tmp/avc-delivery-ci

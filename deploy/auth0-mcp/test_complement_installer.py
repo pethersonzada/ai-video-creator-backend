@@ -22,14 +22,17 @@ class InstallerTests(unittest.TestCase):
             old[n]=i.sha((self.dest/n).read_bytes());new[n]=i.sha((self.stage/n).read_bytes())
         for n in (name for role in i.ROLES for name in i.role_assets(role)):
             (self.stage/n).write_bytes(("new:"+n).encode());new[n]=i.sha((self.stage/n).read_bytes())
+        extra={"worker-launch.py":self.dest,"ai-video-worker.service":self.system}
+        for n in extra:
+            (self.stage/n).write_bytes(("new:"+n).encode());new[n]=i.sha((self.stage/n).read_bytes())
         self.old=old
-        for key,val in {"DEST":self.dest,"TRUST":self.trust,"SYSTEM":self.system,"BEFORE":old,"AFTER":new}.items():
+        for key,val in {"DEST":self.dest,"TRUST":self.trust,"SYSTEM":self.system,"BEFORE":old,"AFTER":new,"EXTRA":extra}.items():
             p=patch.object(i,key,val);p.start();self.addCleanup(p.stop)
         def fake(*args,**kw):
             if args[:2]==("systemctl","show"):
                 return "FragmentPath="+str(self.system/args[2])+"\nDropInPaths=\nNeedDaemonReload=no\nType=oneshot\nLoadState=loaded"
             return ""
-        for key,val in {"run":fake,"idle":lambda:None,"account":lambda:None,"ready":lambda:None}.items():
+        for key,val in {"run":fake,"idle":lambda:None,"account":lambda:None,"initialize_data":lambda:None,"ready":lambda:None}.items():
             p=patch.object(i,key,val);p.start();self.addCleanup(p.stop)
         p=patch.object(i.signal,"signal");p.start();self.addCleanup(p.stop)
     def test_apply_and_manual_restore(self):
@@ -44,6 +47,27 @@ class InstallerTests(unittest.TestCase):
             payload,unit=i.role_assets(role)
             self.assertFalse((self.trust/(role+".json")).exists())
             self.assertFalse((self.system/unit).exists())
+    def test_recovery_before_backup_finished(self):
+        (self.backup/i.CHANGES[0]).write_bytes(b"partial")
+        i.recover(self.backup)
+        i.verify(self.dest,self.old)
+    def test_recovery_after_sigkill(self):
+        import signal
+        pid=os.fork()
+        if pid==0:
+            # the child dies immediately after a real atomic file replacement
+            original=i.replace
+            def killed(src,dst):
+                original(src,dst)
+                if dst==self.dest/i.CHANGES[0]:os.kill(os.getpid(),signal.SIGKILL)
+            i.replace=killed
+            i.apply(self.stage,self.backup)
+            os._exit(2)
+        _,status=os.waitpid(pid,0)
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertEqual(os.WTERMSIG(status),signal.SIGKILL)
+        i.recover(self.backup)
+        i.verify(self.dest,self.old)
     def test_failed_readiness_rolls_back(self):
         with patch.object(i,"ready",side_effect=[RuntimeError("fixture failure"),None]):
             with self.assertRaises(RuntimeError):i.apply(self.stage,self.backup)
@@ -66,3 +90,4 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(list(self.system.iterdir()))
         i.verify(self.dest,self.old)
 if __name__=="__main__":unittest.main()
+

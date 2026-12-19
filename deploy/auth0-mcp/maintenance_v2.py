@@ -140,7 +140,7 @@ TRUST=Path("/etc/avc-auth0-mcp/reviewed")
 # Parameterized roles use only fixed identifiers and a closed render profile.
 # Application account authorization belongs to the independently configured
 # payload; never accept a caller-selected account, URL, source path or command.
-PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android", "worker_release", "worker_revert", "migration", "project_apply", "project_restore"}
+PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android", "worker_release", "worker_revert", "migration", "project_apply", "project_restore", "package_upgrade"}
 
 def validate_parameters(role, parameters):
     if type(parameters) is not dict:
@@ -157,6 +157,7 @@ def validate_parameters(role, parameters):
         "worker_release": {"revision", "manifest_sha256"},
         "worker_revert": {"revision", "manifest_sha256"},
         "migration": {"migration_id"},
+        "package_upgrade": {"manifest_sha256"},
         "project_apply": {"before_sha256", "after_sha256"},
         "project_restore": {"before_sha256", "after_sha256"},
     }[role]
