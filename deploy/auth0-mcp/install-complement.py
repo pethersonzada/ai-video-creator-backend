@@ -2,10 +2,10 @@
 """One-time independent operator-reviewed complement. Never run through MCP."""
 import fcntl, hashlib, json, os, platform, pwd, grp, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
-REV="41d2c2b834cf2361fddd5cb64ccb9ef56ca1fb44"
-RUN_ID=50428219533
+REV="d1365f851eae91835078c098d53c52b7b07eef90"
+RUN_ID=50428702855
 WORKFLOW=".github/workflows/avc-complement-restore.yml"
-WORKFLOW_SHA="a81f6a3af1fd0ebaa223b42e015250b747d73401008759f0fc90668e855e8a80"
+WORKFLOW_SHA="3c86b5f559e01a87b77d1525c3466e303dc2b997c069f7cdaaa785dd75c8b59c"
 REPO="pethersonzada/ai-video-creator-backend"
 HOST="instance-hunter-amd-84a37a26"
 URL="https://137-131-243-114.sslip.io"
@@ -64,34 +64,35 @@ AFTER={
     "broker.py": "90ca9237ff4c6fd6be68025ca0bac38cf509907658a83dd153327eb736ab9a26",
     "complement_roles.py": "e0817c5e2c14bb6b90fd5d93d00044d8f6ced6dd55158223f40b3bc3f840ce5b",
     "install-v2.py": "61361eef39d0b6b03bbfb4b3eab3d9dbfd555f580c8a758471985b3acbeee949",
-    "job_cancel.payload": "aee2e6d1ffe2318e5108a2084261933ed7dce535657d227f55aee39948101759",
-    "job_generate.payload": "521154ff7f38942954b2462356d924d7284e354890f43f692d480e07dbf0a97d",
-    "job_resume.payload": "fbdd6c92963422f966b4c17e181b7d5e7cfc3b9b5b032744cb67ecaa4b4e1b0d",
+    "job_cancel.payload": "21a0a679e6c0f65d41068a6b14fde5bfe5f3101f55c236608306da2a21370c18",
+    "job_generate.payload": "4e17972986cff40cd5ab39dd6f2b2cb28a946ccd905c46b1c9e4ac4ac056cdf5",
+    "job_resume.payload": "45e47a4de126ab18cdcf98243e632f89d8dc73b6f892e3bbedf96184f8ec441a",
     "maintenance.sh": "fca9a87901957b3a1e0398b4bfdc0735f90b686753b62f87c0d4e9fcbda27d5b",
     "maintenance_v2.py": "659211836853101cef8e7245670adb89c520da9b8b8f44dc283d1f55c43d0c69",
-    "migration.payload": "685253909a3a4ebb8825c2f5c7b464b0b59ab6f6e020ad06b67ceea5dcf913cc",
+    "migration.payload": "5293cd62919ae97ae908f59df6d31d1e495a5d2c9ef26084f08c51d1c69700d5",
     "operations.py": "5b920bdc0daa7843663a6ea3b675b4193cb6817a04bb2db725b214a9c603f4a7",
-    "package_upgrade.payload": "b1d4b0be9ec77dba4ba6bf661ca94ce6d4252f591bbbe1e4ed54dd7c49ceba16",
+    "package_upgrade.payload": "cc88b30fdaf02f6ba6e0e458b660097236ce60bd896ba0b7514ec42afe936126",
     "patch_caddy.py": "5dd50246dfdf7d0da533b416ebbc6e66fe6b5ec0151f80dd71d771c0bc561e74",
     "patch_nginx.py": "4364fdb38f5ac69a43e5a5b366e71b19000647fa26b187b129f437336a78ee34",
     "policy.py": "ce843dd4c9e7e8fcad276999c3d93587a314c88753dba987290c37ea529680b0",
-    "project_apply.payload": "a6d2a5438a701bdb4b2c7adf893e68f62a2c761148cf6e6ce0d32ed44355d19c",
-    "project_restore.payload": "df2b83f1aebe2575eda3acfc9a7620190ce0e752d62b2acc3d1eb4da8ba8bc89",
-    "publish_android.payload": "c0de3b6d806377360e669f2640cf260dbbf227d4803eb92cdaf7fafd35e50312",
+    "project_apply.payload": "0c5e0a30f42f7ef932ae6c30d503e29cc7df816694f6fe167fbcc11f7e82c340",
+    "project_restore.payload": "8d316ba1b3afc4a5109e992da174c9d0a39f88dea3ac5482b867aaf72fb17a0e",
+    "publish_android.payload": "442c4dd1fab0ad80d69dca65d02ba3429bcbcfb48b58f2e882f0297df59d9db0",
     "release_control.py": "aedf0fa6062d7814e08c4878366c1dcd861eb75db3e2c2c31251f5b36bd45ce4",
     "release_selection.py": "588cb1eeed5e752c7e9950694f38f210d02677f9f21ee4c006683b0eef8b14eb",
     "render_action_body.py": "c0dabda7cbbb100ca571722f647629d85120b8b20eeee95007c17d954166f35c",
-    "render_action_wrapper.py": "3ff81f9458c5b461fc5bb5d4687e40b09aff1dbbd42f324313ae41be969e637a",
+    "render_action_wrapper.py": "0b760f4da6f91aaa0495c64c552f089e6792ea63eff75b221056dcbff1ff2064",
     "requirements.txt": "5d819d405e3c47921e85e6890fcd921d8aca8104c4528e423c847f5081508096",
     "restore_rehearsal.payload": "50065bd66fa91128d087c23b097f95af7f4392504fd37cfb5289ed93fcd32752",
     "reviewed_assets_body.py": "232ff94d38fdbfcb02db6a114f87ad63359144e006811c574de600e544da9c6d",
     "server.py": "8e7a8a78d37cd298ff2ae1cecbe52161975e19bb8b5153d1ecfcd7ba23cb303f",
+    "test-migration-fixture.sql": "b3d70bf1653abf02c040ea7f5ef2a7bde17936de8e764234227108d0521a457b",
     "test_adapter_update.py": "188ad5493e3c83fa257c47721662d801572eefaa80580731da5d496e18e72a00",
     "test_admin.py": "94da093d75be4b23609d471b7a440396cc019cd61091007eeaea949d5909d17b",
     "test_android_signing.py": "176ebcf43c73f272c0c6e5c7b275cb1d6741f224df4fbcf5d01e58030defd02a",
     "test_bootstrap_v2.py": "f5c4d37fb55f98d2d76c51acf520b09825dee3981055d744c52df1095e98dedf",
     "test_complement_roles.py": "ff19b98f417a1f4dc35fd4c5ef937dfcbe898c97b57a0a9f77a787ad3d58eb15",
-    "test_new_reviewed_assets.py": "b5f980d1194f171c8c5692fd57fdaa082811e4e5e92ff34611b30e647af7050a",
+    "test_new_reviewed_assets.py": "170462a2634901925d78bd116efe3764df8a1caf14a95c0d9b875dadb7e50367",
     "test_nginx.py": "1694720a0ef60840e07dfc63f5e2f8e0d4c4b82c2e6da5194679166d5d1d641e",
     "test_policy.py": "d059a9043fcd44d0606a9bf952dbfdee7190aa02c7d9c4e3e9f510c9fbac301a",
     "test_release_control.py": "7ec869f58759164dbe81a9b80a9e28e11479e4ed02107a9667c655122da29867",
@@ -101,10 +102,10 @@ AFTER={
     "test_reviewed_payloads.py": "a2213c33cbec0408427d41062e53020e2901c6fb45015097908d88f5396e056c",
     "test_server.py": "0794de12bc3cd6d8bfde7ee409d65b62982a84413f74c9636454398915486aa6",
     "update_tools.py": "2d826906a57d281fd7ba7606b67e64525d2f3b1e03f5a4772ad9d457a9948c3d",
-    "worker-launch.py": "69c6f2c7a377150e40083a876d8c8ef34f102aefffa694eab4597c80fec69733",
-    "worker_release.payload": "b09b9991d48eb9b9cd9a9ad8a7bac435fa5606f0fa4c76bf5e38dbe0ba1a1a7b",
+    "worker-launch.py": "c3dfc1c101b6a7c8af2ad5dfc1266d0e569bb89c2f0ce2a931db72dc5a625713",
+    "worker_release.payload": "295026069987c0efb8c6f870c6e6b1594703a8fe23380838de3d59b3325af6b4",
     "worker_restart.payload": "9cf1b8319d27a69a5d60e8269377342266121ef6846f33c3d10e8a25ece33419",
-    "worker_revert.payload": "116b30b45348e0d09eb714ff317f2a89c040ec55cb8b913f7209ef05969a03af",
+    "worker_revert.payload": "5469bf5d993c015c4af03b788c16c361fbf3f03eeff9a5131c71a02358532eb9",
     "worker_start.payload": "26aea0e36f8c8093db126fd3850e3d1cc5c3c6bb95cfbf5db89b4de99dc60360",
     "worker_stop.payload": "517322b1a187b01a0daa7b67e132c47e9e28b00a7412b303c85981403c3ada40"
 }
