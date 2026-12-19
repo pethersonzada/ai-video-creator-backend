@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""One reviewed rehearsal of the known interrupted AVC release backup.
+No caller arguments, no production restore, no provider or network access.
+"""
+import fcntl, hashlib, json, os, pwd, re, stat, subprocess, tempfile, time
+from pathlib import Path
+
+HOST="instance-hunter-amd-84a37a26"
+BACKUP=Path("/var/backups/ai-video-creator/mcp-release-321c083d34b46e2c6fda00ee115e16e36eb12045/ai_video.gpg")
+KEY=Path("/etc/avc-auth0-mcp/backup-passphrase")
+STATE=Path("/var/lib/avc-admin-control")
+EXPECTED_BYTES=15306
+USER="avc-restore"
+PG=Path("/usr/lib/postgresql/14/bin")
+LIMIT=256*1024*1024
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/nonexistent"}
+phase="preflight"
+
+def require(ok):
+    if not ok:raise RuntimeError("precondition")
+def trusted(path,limit):
+    require(path.resolve()==path)
+    st=path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o600 and 0<st.st_size<=limit)
+    for d in (path.parent,path.parent.parent):
+        parent_stat=d.lstat()
+        require(stat.S_ISDIR(parent_stat.st_mode) and parent_stat.st_uid==0 and not parent_stat.st_mode&0o022)
+    return st
+def run(*args,timeout=60,stdin=subprocess.DEVNULL):
+    return subprocess.run([str(a) for a in args],cwd="/",env=ENV,stdin=stdin,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=timeout,check=True).stdout.decode().strip()
+def pg(*args,timeout=60,stdin=subprocess.DEVNULL):
+    return run("/usr/sbin/runuser","-u",USER,"--",PG/args[0],*args[1:],timeout=timeout,stdin=stdin)
+def report(status,checksum):
+    result={"status":status,"phase":phase,"archive_sha256":checksum,
+            "invocation_id":os.environ.get("INVOCATION_ID",""),"utc":int(time.time())}
+    tmp,name=tempfile.mkstemp(prefix=".restore-",dir=STATE)
+    try:
+        with os.fdopen(tmp,"w") as f:json.dump(result,f);f.flush();os.fsync(f.fileno())
+        os.replace(name,STATE/"restore-rehearsal.json")
+        fd=os.open(STATE,os.O_DIRECTORY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    finally:Path(name).unlink(missing_ok=True)
+def rehearse():
+    global phase
+    checksum=""
+    try:
+        require(trusted(BACKUP,LIMIT).st_size==EXPECTED_BYTES)
+        trusted(KEY,4096)
+        u=pwd.getpwnam(USER)
+        require(0<u.pw_uid<1000 and u.pw_shell in ("/usr/sbin/nologin","/bin/false") and u.pw_dir in ("/nonexistent","/var/empty"))
+        require(set(os.getgrouplist(USER,u.pw_gid))=={u.pw_gid})
+        checksum=hashlib.sha256(BACKUP.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="avcr-",dir="/tmp") as temp:
+            root=Path(temp)
+            # Root retains ownership of the archive; isolated DB user can only traverse parent.
+            root.chmod(0o711)
+            ghome=root/"gpg";ghome.mkdir(mode=0o700)
+            cluster=root/"cluster";cluster.mkdir(mode=0o700)
+            sock=root/"socket";sock.mkdir(mode=0o700)
+            for d in (cluster,sock):os.chown(d,u.pw_uid,u.pw_gid)
+            archive=ghome/"archive.dump"
+            gpg=["/usr/bin/gpg","--homedir",ghome,"--batch","--yes","--no-tty","--no-symkey-cache","--pinentry-mode","loopback","--passphrase-file",KEY]
+            phase="decrypt"
+            try:
+                run(*gpg,"--max-output",str(LIMIT),"--output",archive,"--decrypt",BACKUP)
+                require(archive.is_file() and 0<archive.stat().st_size<=LIMIT)
+                archive.chmod(0o600)
+                phase="catalog"
+                run(PG/"pg_restore","--list",archive)
+                phase="agent_cleanup"
+                run("/usr/bin/gpgconf","--homedir",ghome,"--kill","gpg-agent")
+                phase="initdb"
+                pg("initdb","-D",cluster,"--auth-local=trust","--auth-host=reject","--no-locale","-E","UTF8")
+                started=False
+                try:
+                    phase="start"
+                    # No TCP listener, private socket only, small memory configuration.
+                    pg("pg_ctl","-D",cluster,"-l",cluster/"server.log","-w","-t","30","-o",
+                       "-c listen_addresses='' -c unix_socket_directories="+str(sock)+" -c port=55439 -c shared_buffers=32MB -c max_connections=5 -c work_mem=2MB -c maintenance_work_mem=16MB","start")
+                    started=True
+                    phase="restore"
+                    pg("createdb","-h",sock,"-p","55439","-U",USER,"avc_rehearsal")
+                    with archive.open("rb") as f:
+                        pg("pg_restore","-h",sock,"-p","55439","-U",USER,"-d","avc_rehearsal",
+                           "--no-owner","--no-privileges","--exit-on-error",stdin=f,timeout=120)
+                    phase="verify"
+                    result=pg("psql","-XAt","-h",sock,"-p","55439","-U",USER,"-d","avc_rehearsal","-v","ON_ERROR_STOP=1","-c",
+                              "SELECT (to_regclass('public.accounts') IS NOT NULL AND to_regclass('public.video_jobs') IS NOT NULL)::int")
+                    require(result=="1")
+                finally:
+                    if started:pg("pg_ctl","-D",cluster,"-w","-t","30","-m","fast","stop")
+            finally:
+                # Best effort only when an earlier error is already being propagated.
+                try:run("/usr/bin/gpgconf","--homedir",ghome,"--kill","gpg-agent")
+                except (OSError,subprocess.SubprocessError):pass
+        phase="complete";report("passed",checksum)
+    except BaseException:
+        report("failed",checksum)
+        raise
+
+def main():
+    require(os.geteuid()==0 and os.uname().nodename==HOST and len(__import__("sys").argv)==1)
+    os.umask(0o077)
+    with open("/run/lock/ai-video-ops.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        rehearse()
+if __name__=="__main__":
+    try:main()
+    except BaseException:
+        print("AVC restore rehearsal failed phase="+phase,flush=True)
+        raise SystemExit(1)

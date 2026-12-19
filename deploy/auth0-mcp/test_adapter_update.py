@@ -83,6 +83,11 @@ class UpdateTests(unittest.TestCase):
         with patch.object(b,"unit",return_value={"ActiveState":"failed"}),patch.object(b,"run",return_value=raw):
             out=b.read("operation_status")
         self.assertEqual(out["deployment_diagnostics"],[{"utc_epoch":1,"failure_category":"CalledProcessError"}])
+    def test_deployment_phase_allowlisted(self):
+        raw="\n".join(json.dumps({"MESSAGE":m,"__REALTIME_TIMESTAMP":"1000000"}) for m in ["Reviewed maintenance phase: backup_catalog","Reviewed maintenance phase: secret-token","Reviewed maintenance phase: backup_encrypt raw text"])
+        with patch.object(b,"unit",return_value={"ActiveState":"failed"}),patch.object(b,"run",return_value=raw):
+            out=b.read("operation_status")
+        self.assertEqual(out["deployment_diagnostics"],[{"utc_epoch":1,"failure_phase":"backup_catalog"}])
 class SmokePermissionsTests(unittest.TestCase):
     def test_private_umask_staging_is_readable(self):
         with tempfile.TemporaryDirectory() as td:

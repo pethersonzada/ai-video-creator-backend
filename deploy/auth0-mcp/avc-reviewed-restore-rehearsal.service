@@ -1,0 +1,24 @@
+[Unit]
+Description=AVC reviewed isolated restoration rehearsal (no production restore)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/restore_rehearsal.payload
+TimeoutStartSec=300
+MemoryMax=256M
+CPUQuota=75%
+TasksMax=64
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/avc-admin-control /run/lock
+InaccessiblePaths=/var/lib/postgresql /run/postgresql /opt/ai-video-creator
+RestrictAddressFamilies=AF_UNIX
+KillMode=control-group

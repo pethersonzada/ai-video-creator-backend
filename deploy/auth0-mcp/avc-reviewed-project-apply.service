@@ -1,0 +1,20 @@
+[Unit]
+Description=AVC reviewed project_apply
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/project_apply.payload
+TimeoutStartSec=240
+MemoryMax=256M
+TasksMax=32
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/avc-admin-control /run/lock /var/lib/ai-video-creator/project-config
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+KillMode=control-group

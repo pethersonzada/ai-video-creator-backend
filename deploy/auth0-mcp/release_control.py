@@ -10,6 +10,7 @@ SERVICE="ai-video-creator"
 ALLOWED={"ai_multi.py","production.py","jobs.py","app.py"}
 OPS={"deploy_backend","rollback_backend"}
 HEX=re.compile(r"[a-f0-9]{40}")
+PHASE="authorize"
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root"}
 def require(ok,msg):
     if not ok:raise RuntimeError(msg)
@@ -118,30 +119,50 @@ def snapshot(current,p):
     return {n:secure_read(current/n) for n in ALLOWED}
 def matches(data,p,side):
     return all(blob(data[n])==h[side] for n,h in p["files"].items()) and all(blob(data[n])==h for n,h in p["guards"].items())
+BACKUP_KEY=Path("/etc/avc-auth0-mcp/backup-passphrase")
+MAX_ARCHIVE=256*1024*1024
+
 def backup_database(dest):
-    # Existing root-owned backup passphrase, never printed or copied.
-    key=Path("/etc/avc-auth0-mcp/backup-passphrase")
-    secure_read(key,4096)
-    require(stat.S_IMODE(key.stat().st_mode)==0o600,"Invalid backup key permissions")
-    with tempfile.TemporaryDirectory(prefix=".gpg-",dir=dest) as home:
-        gpg=["gpg","--homedir",home,"--batch","--yes","--no-tty","--no-symkey-cache","--pinentry-mode","loopback","--passphrase-file",str(key)]
+    global PHASE
+    secure_read(BACKUP_KEY,4096)
+    require(stat.S_IMODE(BACKUP_KEY.stat().st_mode)==0o600,"Invalid backup key permissions")
+    # GnuPG agent Unix-domain sockets have a short pathname limit. Never put
+    # GNUPGHOME beneath the deeply nested release journal.
+    with tempfile.TemporaryDirectory(prefix="avcgpg-",dir="/tmp") as home:
+        gpg=["gpg","--homedir",home,"--batch","--yes","--no-tty","--no-symkey-cache","--pinentry-mode","loopback","--passphrase-file",str(BACKUP_KEY)]
         target=dest/"ai_video.gpg"
-        dump=subprocess.Popen(["runuser","-u","postgres","--","pg_dump","-Fc","ai_video"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV)
+        require(not os.path.lexists(target),"Backup already exists")
+        completed=False
         try:
-            subprocess.run(gpg+["--symmetric","--cipher-algo","AES256","--output",str(target)],stdin=dump.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=ENV,check=True,timeout=60)
-            require(dump.wait(timeout=10)==0 and target.is_file() and target.stat().st_size>0,"Encrypted backup failed")
+            PHASE="backup_encrypt"
+            dump=subprocess.Popen(["runuser","-u","postgres","--","pg_dump","-Fc","ai_video"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV)
+            try:
+                subprocess.run(gpg+["--symmetric","--cipher-algo","AES256","--output",str(target)],stdin=dump.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=ENV,check=True,timeout=60)
+                require(dump.wait(timeout=10)==0 and target.is_file() and 0<target.stat().st_size<=MAX_ARCHIVE,"Encrypted backup failed or exceeds rehearsal limit")
+                target.chmod(0o600)
+                with target.open("rb") as encrypted:os.fsync(encrypted.fileno())
+                sync_dir(dest)
+            finally:
+                dump.stdout.close()
+                if dump.poll() is None:dump.kill();dump.wait()
+            # Authenticate the entire ciphertext before consuming the catalog.
+            # The plaintext is temporary, root-only, size-bounded and removed on exit.
+            PHASE="backup_decrypt"
+            archive=Path(home)/"archive.dump"
+            subprocess.run(gpg+["--max-output",str(MAX_ARCHIVE),"--output",str(archive),"--decrypt",str(target)],
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=ENV,check=True,timeout=60)
+            require(archive.is_file() and 0<archive.stat().st_size<=MAX_ARCHIVE,"Invalid decrypted archive")
+            archive.chmod(0o600)
+            PHASE="backup_catalog"
+            run("pg_restore","--list",str(archive),timeout=30)
+            completed=True
         finally:
-            dump.stdout.close()
-            if dump.poll() is None:dump.kill();dump.wait()
-        check=subprocess.Popen(gpg+["--decrypt",str(target)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV)
-        try:
-            subprocess.run(["pg_restore","--list"],stdin=check.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=ENV,check=True,timeout=30)
-            while check.stdout.read(65536):pass
-            require(check.wait(timeout=10)==0,"Backup verification failed")
-        finally:
-            check.stdout.close()
-            if check.poll() is None:check.kill();check.wait()
-        run("gpgconf","--homedir",home,"--kill","gpg-agent")
+            if completed:
+                PHASE="backup_agent_cleanup"
+                run("gpgconf","--homedir",home,"--kill","gpg-agent")
+            else:
+                try:run("gpgconf","--homedir",home,"--kill","gpg-agent")
+                except (OSError,subprocess.SubprocessError):pass
 def switch(current,p,prior,target):
     modes={n:stat.S_IMODE((current/n).stat().st_mode) for n in p["files"]}
     stopped=False;changed=[]
@@ -162,7 +183,32 @@ def switch(current,p,prior,target):
                 for n in changed:atomic(current/n,prior[n],modes[n])
             run("systemctl","start",SERVICE);ready()
         raise
+def sync_dir(path):
+    fd=os.open(path,os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def secure_recovery_directory(backup):
+    st=backup.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o700,"Invalid recovery directory")
+
+def preserve_incomplete_backup(backup,p,d,data):
+    # Called only after the reviewed BEFORE hashes match and the shared lock
+    # is held. No deletion, overwrite, or reuse of an unverified backup.
+    if not os.path.lexists(backup):return
+    secure_recovery_directory(backup.parent)
+    secure_recovery_directory(backup)
+    require(not any(os.path.lexists(backup/name) for name in ("completed","rolled-back")),"Completed recovery journal exists")
+    require(secure_read(backup/"manifest.sha256",256).decode().strip()==d,"Incomplete recovery journal mismatch")
+    require(all(secure_read(backup/n)==data[n] for n in p["files"]),"Incomplete recovery sources mismatch")
+    archive=Path(tempfile.mkdtemp(prefix=backup.name+".incomplete.",dir=backup.parent))
+    os.rename(backup,archive/"journal")
+    sync_dir(archive);sync_dir(backup.parent)
+    print("Previous incomplete release journal preserved",flush=True)
+
 def apply(p,d,op):
+    global PHASE
+    PHASE="preflight"
     current=current_dir();data=snapshot(current,p)
     backup=BACKUPS/("mcp-release-"+p["revision"])
     if op=="deploy_backend":
@@ -170,12 +216,22 @@ def apply(p,d,op):
             require(secure_read(backup/"manifest.sha256",256).decode().strip()==d,"Missing matching recovery journal")
             print("Exact revision already installed; no action");return
         require(matches(data,p,"before"),"Installed hashes differ from reviewed baseline")
-        verify_ci(p);target=fetch_sources(p);idle();ready()
+        PHASE="ci_verify"
+        verify_ci(p)
+        PHASE="source_download"
+        target=fetch_sources(p)
+        PHASE="preflight"
+        idle();ready()
+        PHASE="backup_prepare"
+        preserve_incomplete_backup(backup,p,d,data)
         backup.mkdir(mode=0o700,exist_ok=False)
         for n in p["files"]:atomic(backup/n,data[n])
         atomic(backup/"manifest.sha256",(d+"\n").encode())
+        PHASE="backup_database"
         backup_database(backup)
+        PHASE="switch"
         switch(current,p,data,target)
+        PHASE="journal_complete"
         atomic(backup/"completed",b"OK\n")
         print("Deployment ready; source hashes confirmed; encrypted DB catalog checked; no regeneration")
     else:
@@ -183,7 +239,9 @@ def apply(p,d,op):
         require(secure_read(backup/"manifest.sha256",256).decode().strip()==d,"Recovery journal mismatch")
         target={n:secure_read(backup/n) for n in p["files"]}
         require(all(blob(target[n])==p["files"][n]["before"] for n in target),"Recovery source mismatch")
+        PHASE="rollback_switch"
         switch(current,p,data,target)
+        PHASE="journal_complete"
         atomic(backup/"rolled-back",b"OK\n")
         print("Source rollback and readiness confirmed; database retained")
 def main():
@@ -197,4 +255,5 @@ if __name__=="__main__":
     try:main()
     except Exception as exc:
         # Only constant diagnostic categories, never credentials or raw subprocess output.
-        print("Reviewed maintenance failed: "+type(exc).__name__,file=sys.stderr);sys.exit(1)
+        print("Reviewed maintenance failed: "+type(exc).__name__,file=sys.stderr)
+        print("Reviewed maintenance phase: "+PHASE,file=sys.stderr);sys.exit(1)

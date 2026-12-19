@@ -1,5 +1,5 @@
 """Fixed, bounded AVC diagnostics. No caller-provided commands, paths, SQL or URLs."""
-import hashlib, json, os, re, socket, ssl, time
+import hashlib, json, os, re, socket, ssl, time, uuid
 from pathlib import Path
 import release_control as release
 
@@ -137,7 +137,99 @@ ROLES={
 SCOPES["reviewed_inventory"]="infra:system"
 SCOPES["reviewed_results"]="infra:system"
 TRUST=Path("/etc/avc-auth0-mcp/reviewed")
-def plan(role,run):
+# Parameterized roles use only fixed identifiers and a closed render profile.
+# Application account authorization belongs to the independently configured
+# payload; never accept a caller-selected account, URL, source path or command.
+PARAMETER_ROLES = {"job_generate", "job_cancel", "job_resume", "publish_android", "worker_release", "worker_revert", "migration", "project_apply", "project_restore", "package_upgrade"}
+
+def validate_parameters(role, parameters):
+    if type(parameters) is not dict:
+        raise ValueError("parameters")
+    if role not in PARAMETER_ROLES:
+        if parameters:
+            raise ValueError("unexpected parameters")
+        return {}
+    keys = {
+        "job_generate": {"job_id", "profile"},
+        "job_cancel": {"job_id"},
+        "job_resume": {"job_id"},
+        "publish_android": {"artifact_sha256", "version_code"},
+        "worker_release": {"revision", "manifest_sha256"},
+        "worker_revert": {"revision", "manifest_sha256"},
+        "migration": {"migration_id"},
+        "package_upgrade": {"manifest_sha256"},
+        "project_apply": {"before_sha256", "after_sha256"},
+        "project_restore": {"before_sha256", "after_sha256"},
+    }[role]
+    if set(parameters) != keys:
+        raise ValueError("parameter schema")
+    out = dict(parameters)
+    if "job_id" in keys:
+        value = out["job_id"]
+        if type(value) is not str or len(value) != 36:
+            raise ValueError("job id")
+        try:
+            if str(uuid.UUID(value)) != value or uuid.UUID(value).int == 0:
+                raise ValueError("job id")
+        except (ValueError, AttributeError):
+            raise ValueError("job id") from None
+    if "profile" in keys and out["profile"] not in ("economy-720", "cinema-720"):
+        raise ValueError("profile")
+    if "artifact_sha256" in keys:
+        if type(out["artifact_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}",out["artifact_sha256"]):
+            raise ValueError("artifact hash")
+        if type(out["version_code"]) is not int or not 1 <= out["version_code"] <= 2100000000:
+            raise ValueError("version code")
+    for key in keys & {"manifest_sha256", "before_sha256", "after_sha256"}:
+        if type(out[key]) is not str or not re.fullmatch("[a-f0-9]{64}",out[key]):
+            raise ValueError("hash")
+    if "before_sha256" in keys and out["before_sha256"] == out["after_sha256"]:
+        raise ValueError("identical hashes")
+    if "revision" in keys and (type(out["revision"]) is not str or not re.fullmatch("[a-f0-9]{40}",out["revision"])):
+        raise ValueError("revision")
+    if "migration_id" in keys and out["migration_id"] != "008_task_recovery":
+        raise ValueError("migration")
+    return out
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+def durable_unlink(path, missing_ok=False):
+    path.unlink(missing_ok=missing_ok)
+    import os
+    fd=os.open(path.parent,os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def approved_path(role):
+    if role not in PARAMETER_ROLES:
+        raise ValueError("role")
+    return CONTROL / ("review-approved-" + role + ".json")
+
+def stage_parameters(role, record):
+    dest = approved_path(role)
+    if os.path.lexists(dest):
+        old = json.loads(release.secure_read(dest,8192))
+        if old.get("boot_id")==boot_id() and (type(old.get("expires")) is not int or old["expires"] >= time.time()):
+            raise ValueError("approval already staged")
+        durable_unlink(dest)
+    record={**record,"boot_id":boot_id()}
+    release.atomic(dest,json.dumps(record,sort_keys=True,separators=(",",":")).encode())
+
+def consume_parameters(role,run):
+    # Called only by the root-owned reviewed payload, under the shared ops lock.
+    dest = approved_path(role)
+    record = json.loads(release.secure_read(dest,8192))
+    # The unit is activating now, so it must verify immutable contents without
+    # requiring an inactive state (the broker already checked it before start).
+    current = plan(role,run,executing=True)
+    if set(record) != {"plan","parameters","expires","boot_id"} or record["boot_id"]!=boot_id() or record["plan"] != current or type(record["expires"]) is not int or not time.time() < record["expires"] <= current["expires"]:
+        raise ValueError("approval")
+    parameters = validate_parameters(role,record["parameters"])
+    durable_unlink(dest)
+    return parameters
+
+def plan(role,run,executing=False):
     if role not in ROLES:raise ValueError("role")
     name="avc-reviewed-"+role.replace("_","-")+".service"
     path=Path("/etc/systemd/system")/name
@@ -159,7 +251,7 @@ def plan(role,run):
         if h.hexdigest()!=p["artifact_sha256"]:raise ValueError("artifact")
     fields=run("/usr/bin/systemctl","show",name,"--property=FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,Type,LoadState")
     d=dict(line.split("=",1) for line in fields.splitlines() if "=" in line)
-    if d.get("ActiveState") not in ("inactive","failed") or any(d.get(k)!=v for k,v in
+    if d.get("ActiveState") not in (("activating",) if executing else ("inactive","failed")) or any(d.get(k)!=v for k,v in
         {"LoadState":"loaded","Type":"oneshot","FragmentPath":str(path),"DropInPaths":"","NeedDaemonReload":"no"}.items()):raise ValueError("unit state")
     return {**p,"unit":name,"plan_sha256":release.digest(raw)}
 def reviewed(req,scopes,run):
@@ -167,27 +259,36 @@ def reviewed(req,scopes,run):
     role=req["operation"]
     if role not in ROLES or not {"infra:read","infra:"+ROLES[role]}<=scopes:raise ValueError("scope")
     preparing=req["kind"]=="review_prepare"
-    if set(req)!=({"kind","operation","token"} if preparing else {"kind","operation","token","confirmation"}):raise ValueError("request")
+    allowed={"kind","operation","token"} if preparing else {"kind","operation","token","confirmation"}
+    if set(req)!=allowed and not (preparing and set(req)==allowed|{"parameters"}):raise ValueError("request")
+    parameters=validate_parameters(role,req.get("parameters",{})) if preparing else None
     with (CONTROL/"ticket.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         p=plan(role,run)
         ticket=CONTROL/"reviewed-pending.json"
         if preparing:
             token="CONFIRM "+role+" "+secrets.token_hex(16)
-            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"])}
+            record={"plan":p,"confirmation":token,"expires":min(int(time.time())+300,p["expires"]),"parameters":parameters,"boot_id":boot_id()}
             release.atomic(ticket,json.dumps(record).encode())
             return {**record,"requires_explicit_owner_approval":True}
         t=json.loads(release.secure_read(ticket,8192))
-        if t["plan"]!=p or t["expires"]<=time.time() or not secrets.compare_digest(t["confirmation"],req["confirmation"]):raise ValueError("approval")
+        if t.get("boot_id")!=boot_id() or t["plan"]!=p or t["expires"]<=time.time() or not secrets.compare_digest(t["confirmation"],req["confirmation"]):raise ValueError("approval")
         from operations import UNITS
         others=list(UNITS.values())+["avc-mcp-adapter-update.service"]
         others.extend("avc-reviewed-"+r.replace("_","-")+".service" for r in ROLES if (TRUST/(r+".json")).is_file())
         for service in others:
             if run("/usr/bin/systemctl","show",service,"-p","ActiveState","--value") not in ("inactive","failed"):
                 raise ValueError("maintenance active")
-        ticket.unlink()
-        run("/usr/bin/systemctl","start","--no-block",p["unit"])
-        return {"accepted":True,"completed":False,"plan":p}
+        parameters=validate_parameters(role,t.get("parameters",{}))
+        durable_unlink(ticket)
+        if role in PARAMETER_ROLES:
+            stage_parameters(role,{"plan":p,"parameters":parameters,"expires":t["expires"]})
+        try:
+            run("/usr/bin/systemctl","start","--no-block",p["unit"])
+        except BaseException:
+            if role in PARAMETER_ROLES:durable_unlink(approved_path(role),missing_ok=True)
+            raise
+        return {"accepted":True,"completed":False,"plan":p,"parameters":parameters}
 
 def reviewed_results(unit):
     results={}
@@ -195,4 +296,22 @@ def reviewed_results(unit):
         if (TRUST/(role+".json")).is_file():
             state=unit("avc-reviewed-"+role.replace("_","-")+".service")
             results[role]={k:state.get(k) for k in ("ActiveState","Result","ExecMainStatus","InvocationID")}
+    # Only the current systemd invocation can claim a rehearsal result.
+    if "restore_rehearsal" in results:
+        path=CONTROL/"restore-rehearsal.json"
+        try:
+            record=json.loads(release.secure_read(path,4096))
+            valid=(set(record)=={"status","phase","archive_sha256","invocation_id","utc"}
+                and record["status"] in ("passed","failed")
+                and record["phase"] in ("preflight","decrypt","catalog","agent_cleanup","initdb","start","restore","verify","complete")
+                and type(record["utc"]) is int
+                and isinstance(record["archive_sha256"],str)
+                and re.fullmatch("[a-f0-9]{64}|",record["archive_sha256"])
+                and isinstance(record["invocation_id"],str)
+                and re.fullmatch("[a-f0-9]{32}",record["invocation_id"])
+                and record["invocation_id"]==results["restore_rehearsal"]["InvocationID"]
+                and (record["status"]!="passed" or record["phase"]=="complete"))
+            if valid:results["restore_rehearsal"]["rehearsal"]=record
+        except (OSError,ValueError,RuntimeError,TypeError):pass
     return {"reviewed":results}
+

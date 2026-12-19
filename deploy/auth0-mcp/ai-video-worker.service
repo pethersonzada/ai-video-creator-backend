@@ -1,0 +1,26 @@
+[Unit]
+Description=AVC isolated Atelier renderer
+After=local-fs.target
+[Service]
+Type=simple
+User=ai-video
+Group=ai-video
+ExecStart=/usr/bin/python3 -I /opt/avc-auth0-mcp/worker-launch.py
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ai-video-creator/render
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=512M
+MemorySwapMax=256M
+CPUQuota=75%
+TasksMax=64
+LimitNOFILE=256
+LimitFSIZE=134217728
+KillMode=control-group
+TimeoutStopSec=20
+Restart=no

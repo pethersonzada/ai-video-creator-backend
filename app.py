@@ -422,6 +422,8 @@ def production_tenant(uid):
 class SeriesWrite(BaseModel):
     manifest:Manifest
     revision:int=Field(default=0,ge=0)
+from android_delivery import make_router as android_delivery_router
+app.include_router(android_delivery_router(account))
 from render_api import available as render_available, make_router as render_router
 app.include_router(render_router(account, lambda uid, ident: queue.get(uid, ident) if queue else None))
 from device_render import make_router as device_router, enabled as device_render_enabled

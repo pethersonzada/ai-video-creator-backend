@@ -1,0 +1,18 @@
+[Unit]
+Description=AVC reviewed worker_stop
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/worker_stop.payload
+TimeoutStartSec=75
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+KillMode=control-group
+ProtectSystem=strict
+ReadWritePaths=/run/lock
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX

@@ -1,0 +1,65 @@
+name: AVC complement isolated restore and security gates
+on:
+  push:
+    branches: [infra/avc-complement-restore-20261218]
+    paths: ['deploy/auth0-mcp/**', '.github/workflows/avc-complement-restore.yml']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -m pip install -r deploy/auth0-mcp/requirements.txt
+      - name: Existing V2 authorization and regression
+        working-directory: deploy/auth0-mcp
+        run: |
+          set -euo pipefail
+          umask 077
+          python -B -m unittest -q test_adapter_update test_release_control test_admin test_policy test_server test_nginx test_bootstrap_v2 test_review_parameters test_complement_roles test_reviewed_payloads test_render_actions test_android_signing test_new_reviewed_assets
+          python -m py_compile *.payload
+          systemd-analyze verify avc-reviewed-*.service ai-video-worker.service
+      - name: Authenticated Android delivery regression
+        run: |
+          python -m venv /tmp/avc-delivery-ci
+          /tmp/avc-delivery-ci/bin/pip install -r requirements.txt
+          /tmp/avc-delivery-ci/bin/python -B -m unittest -q test_android_delivery
+      - name: Real PostgreSQL 14 and GPG fixture on disposable runner
+        working-directory: deploy/auth0-mcp
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-14 gnupg
+          sudo systemctl start postgresql
+          test "$(sudo -u postgres psql -XAt -c "SELECT count(*) FROM pg_database WHERE datname='ai_video'")" = 0
+          sudo -u postgres createdb ai_video
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ai_video -c "CREATE TABLE accounts(id integer primary key); CREATE TABLE video_jobs(id integer primary key); INSERT INTO accounts VALUES (1); INSERT INTO video_jobs VALUES (1);"
+          sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin avc-restore
+          sudo env GITHUB_ACTIONS=true /usr/bin/python3 -B test_restore_integration.py
+
+      - name: Real fixed migration on isolated database
+        working-directory: deploy/auth0-mcp
+        run: |
+          set -euo pipefail
+          sudo -u postgres createdb avc_migration_fixture
+          trap 'sudo -u postgres dropdb --if-exists avc_migration_fixture' EXIT
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture < test-migration-fixture.sql
+          python - <<'PYSQL' > /tmp/avc-migration-fixture.sql
+          from test_reviewed_payloads import module
+          print(module("migration").MIGRATION)
+          PYSQL
+          for attempt in 1 2; do
+            sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture < /tmp/avc-migration-fixture.sql
+          done
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM schema_migrations")" = 1
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM video_jobs WHERE attempt=0")" = 1
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d avc_migration_fixture -c "UPDATE video_jobs SET status='running';"
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT count(*) FROM job_events WHERE status='running'")" = 1
+          test "$(sudo -u postgres psql -XAt -d avc_migration_fixture -c "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE relname='job_events'")" = t
+          echo "Passed fixed migration twice, preserved job, checksum ledger, trigger and RLS"

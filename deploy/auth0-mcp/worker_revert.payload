@@ -1,0 +1,164 @@
+"""Fixed, hash-bound operations. Root only handles immutable data and pointers."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+HOST = "instance-hunter-amd-84a37a26"
+MCP = Path("/opt/avc-auth0-mcp")
+WORKER = Path("/opt/avc-render")
+PROJECT = Path("/var/lib/ai-video-creator/project-config")
+MIGRATION_ROOT = Path("/var/backups/ai-video-creator")
+ENV = {"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/nonexistent"}
+
+def require(ok):
+    if not ok: raise RuntimeError("reviewed asset precondition")
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def directory(path):
+    require(path.resolve() == path)
+    for p in (path, *path.parents):
+        st=p.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022)
+
+def read(path, limit=262144):
+    directory(path.parent)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and not st.st_mode&0o022 and 0<st.st_size<=limit)
+        raw=f.read(limit+1)
+    require(len(raw)<=limit)
+    return raw
+
+def sync(path):
+    fd=os.open(path,os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def atomic(path,raw,mode=0o644):
+    directory(path.parent)
+    fd,tmp=tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as out:
+            out.write(raw);out.flush();os.fchmod(out.fileno(),mode);os.fsync(out.fileno())
+        os.replace(tmp,path);sync(path.parent)
+    finally: Path(tmp).unlink(missing_ok=True)
+
+def run(*args, timeout=30, data=None):
+    return subprocess.run(args,cwd="/",env=ENV,input=data,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,check=True,timeout=timeout).stdout.decode().strip()
+
+def worker_revision(revision, expected):
+    require(re.fullmatch("[a-f0-9]{40}",revision) and re.fullmatch("[a-f0-9]{64}",expected))
+    base=WORKER/"releases"/revision
+    directory(base)
+    manifest=read(base/"review.json")
+    require(digest(manifest)==expected)
+    m=json.loads(manifest)
+    require(set(m)=={"revision","files"} and m["revision"]==revision and isinstance(m["files"],dict))
+    # A reviewed wheelhouse/checkout is staged by the independent operator.
+    # No download, installation, archive extraction or executable as root.
+    required={"backend/render_service.py","backend/render_worker.py","backend/atelier_renderer.py","backend/render_media.py","backend/cinema_direction.py"}
+    require(required<=set(m["files"]) and 0<len(m["files"])<=20000)
+    actual=set()
+    for p in base.rglob("*"):
+        st=p.lstat()
+        require(not p.is_symlink() and st.st_uid==0 and not st.st_mode&0o022)
+        if p.is_dir():continue
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink==1)
+        rel=p.relative_to(base).as_posix()
+        if rel=="review.json":continue
+        actual.add(rel)
+        h=m["files"].get(rel)
+        require(isinstance(h,str) and re.fullmatch("[a-f0-9]{64}",h))
+        require(0<=st.st_size<=2*1024**3)
+        with p.open("rb") as f:
+            d=hashlib.sha256()
+            for chunk in iter(lambda:f.read(1024*1024),b""):d.update(chunk)
+        require(d.hexdigest()==h)
+    require(actual==set(m["files"]))
+    return base
+
+def switch_worker(role,p):
+    directory(WORKER)
+    require(run("/usr/bin/systemctl","show","ai-video-worker.service","-p","ActiveState","--value") in ("inactive","failed"))
+    worker_revision(p["revision"],p["manifest_sha256"])
+    pointer=WORKER/"selection.json"
+    old=json.loads(read(pointer))
+    require(set(old)=={"current","previous"})
+    entry={"revision":p["revision"],"manifest_sha256":p["manifest_sha256"]}
+    if role=="worker_revert":
+        require(old["previous"]==entry)
+    require(old["current"]!=entry)
+    if old["current"] is not None:
+        require(set(old["current"])==set(entry))
+        worker_revision(**{"revision":old["current"]["revision"],"expected":old["current"]["manifest_sha256"]})
+    # One durable replacement updates both pointers, no half-released state.
+    atomic(pointer,json.dumps({"current":entry,"previous":old["current"]},sort_keys=True).encode())
+
+def policy(raw):
+    p=json.loads(raw)
+    require(type(p) is dict and set(p)=={"profiles"} and type(p["profiles"]) is list and
+            0<len(p["profiles"])<=2 and all(type(v) is str and v in ("economy-720","cinema-720") for v in p["profiles"]) and
+            len(set(p["profiles"]))==len(p["profiles"]))
+    return p
+
+def project(role,p):
+    directory(PROJECT)
+    dest=PROJECT/"render-policy.json"
+    old=read(dest,1024);policy(old)
+    require(digest(old)==p["before_sha256"])
+    source=PROJECT/("incoming" if role=="project_apply" else "history")/(p["after_sha256"]+".json")
+    data=read(source,1024);policy(data)
+    require(digest(data)==p["after_sha256"])
+    backup=PROJECT/"history"/(digest(old)+".json")
+    directory(backup.parent)
+    if backup.exists():require(read(backup,1024)==old)
+    else:atomic(backup,old)
+    atomic(dest,data)
+
+def migrate(p):
+    # 008 is already present in this repository. Only a fixed additive migration,
+    # requiring an encrypted backup, never caller-supplied SQL or application creds.
+    require(p["migration_id"]=="008_task_recovery")
+    import release_control as release
+    release.idle()
+    directory(MIGRATION_ROOT)
+    with tempfile.TemporaryDirectory(prefix="avc-migration-",dir=MIGRATION_ROOT) as tmp:
+        backup=Path(tmp)
+        release.backup_database(backup)
+        # Preserve the encrypted backup even if the DB transaction fails.
+        permanent=MIGRATION_ROOT/("migration-008-"+backup.name)
+        permanent.mkdir(mode=0o700)
+        os.replace(backup/"ai_video.gpg",permanent/"ai_video.gpg");sync(permanent);sync(MIGRATION_ROOT)
+        run("/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql","-X","-v","ON_ERROR_STOP=1","-d","ai_video",
+            timeout=60,data=MIGRATION.encode())
+
+def main(role):
+    require(os.geteuid()==0 and os.uname().nodename==HOST and len(sys.argv)==1)
+    os.umask(0o077)
+    sys.path.insert(0,str(MCP))
+    import maintenance_v2 as v
+    with open("/run/lock/ai-video-ops.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        p=v.consume_parameters(role,run)
+        if role in ("worker_release","worker_revert"):switch_worker(role,p)
+        elif role in ("project_apply","project_restore"):project(role,p)
+        elif role=="migration":migrate(p)
+        else:raise ValueError("role")
+
+MIGRATION="BEGIN;\nSET LOCAL lock_timeout = '5s';\nSET LOCAL statement_timeout = '45s';\nSELECT pg_advisory_xact_lock(83622501);\n-- Additive; all existing jobs and results are retained.\nALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS idempotency_key uuid;\nALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS request_fingerprint text;\nALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0;\nALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS resume_key uuid;\nCREATE UNIQUE INDEX IF NOT EXISTS video_jobs_idempotency_idx\n ON video_jobs(account_id,idempotency_key) WHERE idempotency_key IS NOT NULL;\nCREATE TABLE IF NOT EXISTS job_events (\n id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n account_id uuid NOT NULL REFERENCES accounts(id),\n job_id uuid NOT NULL REFERENCES video_jobs(id) ON DELETE CASCADE,\n status varchar(24) NOT NULL,\n stage varchar(24) NOT NULL,\n attempt integer NOT NULL,\n error_code varchar(64),\n occurred_at timestamptz NOT NULL DEFAULT now()\n);\nCREATE INDEX IF NOT EXISTS job_events_account_cursor ON job_events(account_id,id);\nALTER TABLE job_events ENABLE ROW LEVEL SECURITY;\nALTER TABLE job_events FORCE ROW LEVEL SECURITY;\nDROP POLICY IF EXISTS job_events_read ON job_events;\nCREATE POLICY job_events_read ON job_events FOR SELECT USING (account_id=app_account());\nDROP POLICY IF EXISTS job_events_append ON job_events;\nCREATE POLICY job_events_append ON job_events FOR INSERT WITH CHECK (\n account_id IS NOT NULL AND (account_id=app_account() OR current_setting('app.worker',true)='yes')\n);\nCREATE OR REPLACE FUNCTION emit_video_job_event() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n IF NEW.account_id IS NULL THEN RETURN NEW; END IF;\n IF TG_OP='UPDATE' THEN\n   IF OLD.status IS NOT DISTINCT FROM NEW.status THEN RETURN NEW; END IF;\n END IF;\n -- Serialize cursor allocation per account, not across all tenants.\n PERFORM pg_advisory_xact_lock(hashtextextended(NEW.account_id::text,881));\n INSERT INTO job_events(account_id,job_id,status,stage,attempt,error_code)\n VALUES(NEW.account_id,NEW.id,NEW.status,\n  CASE WHEN NEW.request->'production'->>'operation' IN ('idea','outline','episode','scene')\n    THEN NEW.request->'production'->>'operation' ELSE 'storyboard' END,\n  NEW.attempt,NEW.error_code);\n RETURN NEW;\nEND $$;\nDROP TRIGGER IF EXISTS video_job_events ON video_jobs;\nCREATE TRIGGER video_job_events AFTER INSERT OR UPDATE OF status ON video_jobs\n FOR EACH ROW EXECUTE FUNCTION emit_video_job_event();\nCREATE TABLE IF NOT EXISTS public.schema_migrations (migration_id text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now());\nINSERT INTO public.schema_migrations(migration_id,sha256) VALUES ('008_task_recovery','3523bb1c0f25c39f12def62ef9b82878251a16c60a6e532dc4f78b3a3384a3e9') ON CONFLICT (migration_id) DO NOTHING;\nDO $avc$ BEGIN IF NOT EXISTS (SELECT 1 FROM public.schema_migrations WHERE migration_id='008_task_recovery' AND sha256='3523bb1c0f25c39f12def62ef9b82878251a16c60a6e532dc4f78b3a3384a3e9') THEN RAISE EXCEPTION 'migration checksum mismatch'; END IF; END $avc$;\nCOMMIT;\n\n"
+if __name__=="__main__":
+    try: main('worker_revert')
+    except Exception:
+        print("Reviewed asset operation failed",flush=True)
+        raise SystemExit(1)

@@ -44,9 +44,19 @@ def render_status():
     p=pathlib.Path(root)/"tasks.sqlite3"
     if not p.is_file() or p.resolve()!=p:return {"available":False,"reason":"render_ledger_unavailable"}
     try:
-        with sqlite3.connect("file:"+quote(str(p))+"?mode=ro",uri=True,timeout=1) as con:
-            rows=con.execute("SELECT state,count(*),sum(frames),sum(total) FROM tasks GROUP BY state LIMIT 16").fetchall()
-    except sqlite3.Error:
+        query = """import json,sqlite3,sys
+from urllib.parse import quote
+with sqlite3.connect("file:"+quote(sys.argv[1])+"?mode=ro",uri=True,timeout=1) as con:
+    rows=con.execute("SELECT state,count(*),sum(frames),sum(total) FROM tasks GROUP BY state LIMIT 16").fetchall()
+    print(json.dumps(rows))
+"""
+        raw=run("/usr/sbin/runuser","-u","ai-video","--","/usr/bin/python3","-I","-c",query,str(p))
+        rows=json.loads(raw)
+        if not isinstance(rows,list) or len(rows)>16:raise ValueError("rows")
+        if any(not isinstance(r,list) or len(r)!=4 or type(r[0]) is not str or
+               any(x is not None and (type(x) is not int or x<0) for x in r[1:]) for r in rows):
+            raise ValueError("row")
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
         return {"available":False,"reason":"render_ledger_unreadable"}
     return {"available":True,"states":[{"state":s if s in STATUS else "other","count":n,"frames":f,"total":t} for s,n,f,t in rows]}
 
@@ -167,6 +177,9 @@ def read(op):
                     entry=json.loads(line);msg=entry.get("MESSAGE","")
                     match=re.fullmatch(r"Reviewed maintenance failed: (RuntimeError|CalledProcessError|TimeoutExpired|FileExistsError|PermissionError|FileNotFoundError|InterruptedError|ValueError|OSError)",msg)
                     if match:items.append({"utc_epoch":int(entry.get("__REALTIME_TIMESTAMP","0"))//1000000,"failure_category":match[1]})
+                    # Keep the separate fixed phase event; never include raw journal data.
+                    phase=re.fullmatch(r"Reviewed maintenance phase: (authorize|preflight|ci_verify|source_download|backup_prepare|backup_database|backup_encrypt|backup_decrypt|backup_catalog|backup_agent_cleanup|switch|rollback_switch|journal_complete)",msg)
+                    if phase:items.append({"utc_epoch":int(entry.get("__REALTIME_TIMESTAMP","0"))//1000000,"failure_phase":phase[1]})
                 except (ValueError,TypeError):continue
             result["deployment_diagnostics"]=items[-10:]
         except Exception:result["deployment_diagnostics_unavailable"]=True
@@ -203,12 +216,13 @@ def ticket(kind,op,confirmation=None):
         return {"operation":op,"accepted":True,"completed":False,"unit":UNITS[op],"check":"operation_status"}
 
 def handle(req):
-    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest"}:raise ValueError("invalid request")
+    if not isinstance(req,dict) or set(req)-{"token","kind","operation","confirmation","manifest","parameters"}:raise ValueError("invalid request")
     scopes=authenticate(req["token"])
     op=req["operation"];kind=req["kind"]
     if kind in ("review_prepare","review_execute"):
         import maintenance_v2
         return maintenance_v2.reviewed(req,scopes,run)
+    if "parameters" in req:raise ValueError("unexpected parameters")
     if kind in ("prepare_adapter","execute_adapter"):
         if not {READ,"infra:system"}<=scopes:raise ValueError("scope")
         if kind=="prepare_adapter":
@@ -256,3 +270,4 @@ def main():
     print(json.dumps(result,ensure_ascii=True,separators=(",",":")))
 
 if __name__=="__main__":main()
+

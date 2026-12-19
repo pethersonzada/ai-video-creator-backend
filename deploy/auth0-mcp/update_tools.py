@@ -22,15 +22,16 @@ def broker(request,token):
 
 def register(mcp,SCOPE,TOKEN,slots):
     from maintenance_v2 import ROLES
-    async def reviewed(role,confirmation=None):
+    async def reviewed(role,confirmation=None,parameters=None):
         if role not in ROLES or not {"infra:read","infra:"+ROLES[role]}<=SCOPE.get():raise RuntimeError("Insufficient OAuth scope")
         req={"operation":role,"kind":"review_prepare" if confirmation is None else "review_execute"}
         if confirmation is not None:req["confirmation"]=confirmation
+        elif parameters is not None:req["parameters"]=parameters
         async with slots:return await asyncio.to_thread(broker,req,TOKEN.get())
-    async def prepare_reviewed_action(role:str)->dict:return await reviewed(role)
+    async def prepare_reviewed_action(role:str,parameters:dict|None=None)->dict:return await reviewed(role,parameters=parameters)
     async def execute_reviewed_action(role:str,confirmation:str)->dict:return await reviewed(role,confirmation)
     for fn in (prepare_reviewed_action,execute_reviewed_action):
-        mcp.tool(name=fn.__name__,description="Only locally provisioned, independently reviewed operations. Show exact plan. Execute only on explicit one-use owner approval. See reviewed_inventory.",
+        mcp.tool(name=fn.__name__,description="Only locally provisioned, independently reviewed operations. Show exact plan and parameters. Execute only on explicit one-use owner approval. See reviewed_inventory.",
             annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=False,openWorldHint=False),
             meta={"securitySchemes":[{"type":"oauth2","scopes":["infra:read"]}]})(fn)
     async def remote(req):

@@ -1,0 +1,53 @@
+"""Install fixed renderer dependencies from system-configured signed Ubuntu APT.
+Never accept package names, versions, sources, paths or options from MCP."""
+import fcntl, os, subprocess, sys, json, re, hashlib
+from pathlib import Path
+HOST="instance-hunter-amd-84a37a26"
+PACKAGES=("ffmpeg","nodejs","npm","aapt")
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","HOME":"/root","DEBIAN_FRONTEND":"noninteractive"}
+# Ubuntu metadata/signatures are checked by APT. No remote repository addition;
+# no upgrades of existing installed packages, no removals, no unauthenticated packages.
+BASE=("/usr/bin/apt-get","-o","APT::Get::AllowUnauthenticated=false","-o","Acquire::AllowInsecureRepositories=false",
+      "-o","Acquire::AllowDowngradeToInsecureRepositories=false","-o","DPkg::Lock::Timeout=10",
+      "--no-install-recommends","--no-upgrade","--no-remove")
+def run(*args,timeout=45):
+    return subprocess.run(args,cwd="/",env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,check=True,timeout=timeout).stdout.decode("utf-8","replace")
+def validate_simulation(raw):
+    # apt-get -s reports existing-package upgrades with [old-version].
+    for line in raw.splitlines():
+        if line.startswith("Remv ") or (line.startswith("Inst ") and "[" in line.split(" (",1)[0]):
+            raise RuntimeError("package plan would change existing packages")
+def main():
+    if os.geteuid()!=0 or os.uname().nodename!=HOST or len(sys.argv)!=1:raise RuntimeError("host")
+    os.umask(0o077)
+    with open("/run/lock/ai-video-ops.lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        # Refuse an unsatisfied dependency rather than changing the installed base.
+        sys.path.insert(0,"/opt/avc-auth0-mcp")
+        import maintenance_v2 as v
+        from release_control import secure_read
+        p=v.consume_parameters("package_upgrade",run)
+        raw=secure_read(Path("/etc/avc-auth0-mcp/reviewed/renderer-packages.json"),16384)
+        if hashlib.sha256(raw).hexdigest()!=p["manifest_sha256"]:raise RuntimeError("package manifest")
+        versions=json.loads(raw)
+        if not isinstance(versions,dict) or not set(PACKAGES)<=set(versions) or len(versions)>150:raise RuntimeError("package manifest")
+        if any(not re.fullmatch("[a-z0-9][a-z0-9+.-]{0,95}",k) or type(val) is not str or not re.fullmatch("[0-9][0-9A-Za-z.+:~_-]{0,127}",val) for k,val in versions.items()):
+            raise RuntimeError("package version")
+        specs=tuple(k+"="+val for k,val in sorted(versions.items()))
+        simulation=run(*BASE,"-s","install",*specs)
+        validate_simulation(simulation)
+        for line in simulation.splitlines():
+            if line.startswith("Inst "):
+                match=re.fullmatch(r"Inst ([^ ]+) \(([^ ]+) .+\)",line)
+                if not match or versions.get(match[1])!=match[2]:raise RuntimeError("unpinned dependency")
+        run(*BASE,"-y","install",*specs,timeout=600)
+        for package,version in versions.items():
+            if run("/usr/bin/dpkg-query","-W","-f="+chr(36)+"{Version}",package).strip()!=version:raise RuntimeError("installed version mismatch")
+        for tool in ("/usr/bin/ffmpeg","/usr/bin/ffprobe","/usr/bin/node","/usr/bin/npm"):
+            run(tool,"-version" if "ff" in tool else "--version")
+if __name__=="__main__":
+    try:main()
+    except Exception:
+        print("Reviewed renderer dependency install failed",flush=True)
+        raise SystemExit(1)

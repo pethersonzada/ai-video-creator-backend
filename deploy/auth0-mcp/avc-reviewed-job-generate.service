@@ -1,0 +1,20 @@
+[Unit]
+Description=AVC reviewed tenant render action job_generate
+After=postgresql.service
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/ai-video-creator.env
+ExecStart=/usr/bin/python3 -I /etc/avc-auth0-mcp/reviewed/job_generate.payload
+TimeoutStartSec=60
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/avc-admin-control /var/lib/ai-video-creator/render /run/lock
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+KillMode=control-group
